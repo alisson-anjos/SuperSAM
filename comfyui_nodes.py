@@ -230,6 +230,42 @@ def _inject_saved_lora(blocks, attr_name: str, lora_tensors: dict[str, torch.Ten
     return loaded
 
 
+class MultiLayerFusion(nn.Module):
+    """Learnable scale-matched multi-layer fusion over donor VLM hidden states (e.g. L16 + L22 + L28)."""
+
+    def __init__(self, num_layers: int, hidden_dim: int = 2560):
+        super().__init__()
+        self.num_layers = num_layers
+        self.hidden_dim = hidden_dim
+        self.layer_norms = nn.ModuleList([nn.LayerNorm(hidden_dim, elementwise_affine=True) for _ in range(num_layers)])
+        self.spatial_logits = nn.Parameter(torch.linspace(-0.5, 0.5, num_layers))
+        self.spatial_mix = nn.Parameter(torch.tensor(-1.1))
+        init_lang = torch.full((num_layers,), -4.0)
+        init_lang[-1] = 4.0
+        self.lang_logits = nn.Parameter(init_lang)
+        self.lang_mix = nn.Parameter(torch.tensor(0.0))
+
+    def fuse_spatial(self, states: list[torch.Tensor]) -> torch.Tensor:
+        if len(states) == 1:
+            return states[0]
+        top = states[-1]
+        w = torch.softmax(self.spatial_logits, dim=0)
+        top_rms = top.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-5)
+        blended = sum(w[i] * self.layer_norms[i](states[i]) for i in range(len(states)))
+        alpha = torch.sigmoid(self.spatial_mix)
+        return (1.0 - alpha) * top + alpha * (blended * top_rms)
+
+    def fuse_lang(self, states: list[torch.Tensor]) -> torch.Tensor:
+        if len(states) == 1:
+            return states[0]
+        top = states[-1]
+        w = torch.softmax(self.lang_logits, dim=0)
+        top_rms = top.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-5)
+        blended = sum(w[i] * self.layer_norms[i](states[i]) for i in range(len(states)))
+        alpha = torch.tanh(self.lang_mix)
+        return top + alpha * (blended * top_rms)
+
+
 def _forward_capture_layer(molmo_model, blocks, target_layer: int, **kwargs) -> torch.Tensor:
     captured = {}
 
@@ -242,6 +278,24 @@ def _forward_capture_layer(molmo_model, blocks, target_layer: int, **kwargs) -> 
     finally:
         handle.remove()
     return captured["h"]
+
+
+def _forward_capture_layers(molmo_model, blocks, donor_layers: list[int], **kwargs) -> list[torch.Tensor]:
+    captured: dict[int, torch.Tensor] = {}
+    handles = []
+    for l_idx in donor_layers:
+        def _make_hook(layer_key: int):
+            def _hook(_mod, _inp, out):
+                captured[layer_key] = out[0] if isinstance(out, tuple) else out
+            return _hook
+
+        handles.append(blocks[l_idx - 1].register_forward_hook(_make_hook(l_idx)))
+    try:
+        molmo_model(**kwargs, use_cache=False)
+    finally:
+        for h in handles:
+            h.remove()
+    return [captured[l_idx][0].float() for l_idx in donor_layers]
 
 
 def _models_base_dir() -> Path | None:
@@ -574,6 +628,7 @@ class H3SuperSAMUnifiedLoader:
             target_mean = _get_pk("target_mean").float().to(resident_dev)
             lora_tensors = {k: f.get_tensor(k) for k in all_keys if k.startswith("te_lora.")}
             bridge_sd = {k[len("instance_bridge."):]: f.get_tensor(k) for k in all_keys if k.startswith("instance_bridge.")}
+            fusion_sd = {k[len("layer_fusion."):]: f.get_tensor(k) for k in all_keys if k.startswith("layer_fusion.")}
 
             # 3) Identify Molmo-3 weights (supports both molmo.* prefix and root model.* prefix, BF16 or INT8 ConvRot)
             def _strip_molmo(k: str) -> str:
@@ -626,7 +681,7 @@ class H3SuperSAMUnifiedLoader:
                     )
                     setattr(parent, parts[-1], qmod)
 
-            skip_prefixes = ("sam3.", "detector.", "platos_key.", "instance_bridge.", "te_lora.")
+            skip_prefixes = ("sam3.", "detector.", "platos_key.", "instance_bridge.", "layer_fusion.", "te_lora.")
             model_sd = {}
             for k in all_keys:
                 if k.startswith(skip_prefixes) or k in ("R", "scale", "donor_mean", "target_mean") or k.endswith(".comfy_quant"):
@@ -663,6 +718,12 @@ class H3SuperSAMUnifiedLoader:
             bridge.load_state_dict(bridge_sd, strict=True)
             bridge.eval()
 
+        layer_fusion = None
+        if fusion_sd and len(layers) > 1:
+            layer_fusion = MultiLayerFusion(num_layers=len(layers), hidden_dim=int(R.shape[0])).to(resident_dev)
+            layer_fusion.load_state_dict(fusion_sd, strict=True)
+            layer_fusion.eval()
+
         pipe = {
             "sam3": sam3,
             "sam3_proc": sam3_proc,
@@ -672,11 +733,13 @@ class H3SuperSAMUnifiedLoader:
             "molmo_model": molmo_model,
             "molmo_proc": molmo_proc,
             "blocks": blocks,
+            "donor_layers": sorted(set(layers)),
             "target_layer": target_layer,
             "proj": proj,
             "donor_mean": donor_mean,
             "target_mean": target_mean,
             "bridge": bridge,
+            "layer_fusion": layer_fusion,
             "device": dev,
             "memory_mode": memory_mode,
         }
@@ -750,6 +813,7 @@ class H3SuperSAMLoader:
             target_mean = f.get_tensor("target_mean").float().to(dev)
             lora_tensors = {k: f.get_tensor(k) for k in f.keys() if k.startswith("te_lora.")}
             bridge_sd = {k[len("instance_bridge."):]: f.get_tensor(k) for k in f.keys() if k.startswith("instance_bridge.")}
+            fusion_sd = {k[len("layer_fusion."):]: f.get_tensor(k) for k in f.keys() if k.startswith("layer_fusion.")}
 
         layers = [int(x) for x in json.loads(meta.get("donor_layers", "[28]"))]
         target_layer = max(layers)
@@ -781,6 +845,12 @@ class H3SuperSAMLoader:
             bridge.load_state_dict(bridge_sd, strict=True)
             bridge.eval()
 
+        layer_fusion = None
+        if fusion_sd and len(layers) > 1:
+            layer_fusion = MultiLayerFusion(num_layers=len(layers), hidden_dim=int(R.shape[0])).to(dev)
+            layer_fusion.load_state_dict(fusion_sd, strict=True)
+            layer_fusion.eval()
+
         pipe = {
             "sam3": sam3,
             "sam3_proc": sam3_proc,
@@ -790,11 +860,13 @@ class H3SuperSAMLoader:
             "molmo_model": molmo_model,
             "molmo_proc": molmo_proc,
             "blocks": blocks,
+            "donor_layers": sorted(set(layers)),
             "target_layer": target_layer,
             "proj": proj,
             "donor_mean": donor_mean,
             "target_mean": target_mean,
             "bridge": bridge,
+            "layer_fusion": layer_fusion,
             "device": dev,
         }
         return (pipe,)
@@ -954,10 +1026,12 @@ class H3SuperSAMSegmentAdvanced:
         molmo_proc = super_sam_pipe["molmo_proc"]
         blocks = super_sam_pipe["blocks"]
         target_layer = super_sam_pipe["target_layer"]
+        donor_layers = super_sam_pipe.get("donor_layers") or [target_layer]
         proj = super_sam_pipe["proj"]
         d_mean = super_sam_pipe["donor_mean"]
         t_mean = super_sam_pipe["target_mean"]
         bridge = super_sam_pipe["bridge"]
+        layer_fusion = super_sam_pipe.get("layer_fusion")
         dev = super_sam_pipe["device"]
         memory_mode = super_sam_pipe.get("memory_mode", "keep_in_vram")
         stage_swap = _should_stage_swap(memory_mode, dev)
@@ -994,9 +1068,11 @@ class H3SuperSAMSegmentAdvanced:
             im_ins.append(im_in)
 
         try:
-            # Stage 1: Run Molmo-3 L28 extraction (if stage_swap, keep SAM 3.1 in CPU RAM to cut peak VRAM!)
+            # Stage 1: Run Molmo-3 extraction (if stage_swap, keep SAM 3.1 in CPU RAM to cut peak VRAM!)
             if offload_after or dev.type == "cuda":
                 molmo_model.to(dev)
+                if layer_fusion is not None:
+                    layer_fusion.to(dev)
                 if not stage_swap:
                     sam3.to(dev)
                     if bridge is not None:
@@ -1007,37 +1083,60 @@ class H3SuperSAMSegmentAdvanced:
                     d_mean_dev = d_mean.to(dev)
                     t_mean_dev = t_mean.to(dev)
 
-            l28_cache: list[tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]] = []
+            def _extract_states(im_in_pil: Image.Image, with_ref: bool):
+                if with_ref:
+                    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                    imgs = [ref_pil, im_in_pil]
+                else:
+                    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                    imgs = [im_in_pil]
+                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                inputs = molmo_proc(images=imgs, text=text, return_tensors="pt")
+                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                input_ids = inputs["input_ids"][0]
+                eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                p_start = max(0, eos_idx - n_p)
+
+                if layer_fusion is not None and len(donor_layers) > 1:
+                    layer_states = _forward_capture_layers(molmo_model, blocks, donor_layers, **inputs)
+                    prompt_states = [hs[p_start : eos_idx + 1] for hs in layer_states]
+                    h_prompt_sp = layer_fusion.fuse_spatial(prompt_states)
+                    h_prompt_lang = layer_fusion.fuse_lang(prompt_states)
+                    if with_ref:
+                        low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
+                        ref_states = [hs.index_select(0, low_pos[:196]) for hs in layer_states]
+                        tgt_states = [hs.index_select(0, low_pos[196:392]) for hs in layer_states]
+                        h_ref_sp = layer_fusion.fuse_spatial(ref_states)
+                        h_tgt_sp = layer_fusion.fuse_spatial(tgt_states)
+                        h_ref_lang = layer_fusion.fuse_lang(ref_states)
+                        return h_ref_sp, h_tgt_sp, h_prompt_sp, h_prompt_lang, h_ref_lang
+                    return None, None, h_prompt_sp, h_prompt_lang, None
+
+                h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                h_prompt = h_all[p_start : eos_idx + 1]
+                if with_ref:
+                    low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
+                    h_ref = h_all.index_select(0, low_pos[:196])
+                    h_tgt = h_all.index_select(0, low_pos[196:392])
+                    return h_ref, h_tgt, h_prompt, h_prompt, h_ref
+                return None, None, h_prompt, h_prompt, None
+
+            l28_cache: list[tuple] = []
             if stage_swap:
                 for b in range(B):
-                    im_in = im_ins[b]
-                    if ref_pil is not None and bridge is not None:
-                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-                        inputs = molmo_proc(images=[ref_pil, im_in], text=text, return_tensors="pt")
-                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                        input_ids = inputs["input_ids"][0]
-                        low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
-                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
-                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
-                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
-                        h_ref = h_all.index_select(0, low_pos[:196]).cpu()
-                        h_tgt = h_all.index_select(0, low_pos[196:392]).cpu()
-                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1].cpu()
-                        l28_cache.append((h_ref, h_tgt, h_prompt))
-                    else:
-                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-                        inputs = molmo_proc(images=[im_in], text=text, return_tensors="pt")
-                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                        input_ids = inputs["input_ids"][0]
-                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
-                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
-                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
-                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1].cpu()
-                        l28_cache.append((None, None, h_prompt))
+                    h_ref_s, h_tgt_s, h_p_s, h_p_l, h_ref_l = _extract_states(im_ins[b], ref_pil is not None and bridge is not None)
+                    l28_cache.append((
+                        h_ref_s.cpu() if h_ref_s is not None else None,
+                        h_tgt_s.cpu() if h_tgt_s is not None else None,
+                        h_p_s.cpu(),
+                        h_p_l.cpu(),
+                        h_ref_l.cpu() if h_ref_l is not None else None,
+                    ))
                 # Offload Molmo-3 to CPU RAM before loading SAM 3.1 onto GPU!
                 molmo_model.to("cpu")
+                if layer_fusion is not None:
+                    layer_fusion.to("cpu")
                 _release_vram()
                 sam3.to(dev)
                 if bridge is not None:
@@ -1056,53 +1155,37 @@ class H3SuperSAMSegmentAdvanced:
 
                 if ref_pil is not None and bridge is not None:
                     if stage_swap:
-                        h_ref_c, h_tgt_c, h_prompt_c = l28_cache[b]
-                        h_ref, h_tgt, h_prompt = h_ref_c.to(dev), h_tgt_c.to(dev), h_prompt_c.to(dev)
+                        h_ref_c, h_tgt_c, h_ps_c, h_pl_c, h_refl_c = l28_cache[b]
+                        h_ref, h_tgt, h_prompt_sp, h_prompt_lang, h_ref_lang = (
+                            h_ref_c.to(dev), h_tgt_c.to(dev), h_ps_c.to(dev), h_pl_c.to(dev), h_refl_c.to(dev)
+                        )
                     else:
-                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-                        inputs = molmo_proc(images=[ref_pil, im_in], text=text, return_tensors="pt")
-                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                        input_ids = inputs["input_ids"][0]
-                        low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
-                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
-                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
-                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
-                        h_ref = h_all.index_select(0, low_pos[:196])
-                        h_tgt = h_all.index_select(0, low_pos[196:392])
-                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+                        h_ref, h_tgt, h_prompt_sp, h_prompt_lang, h_ref_lang = _extract_states(im_in, True)
 
                     bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                     bb_v.update(vis_txt_dev)
                     _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
-                    pred_geo_feats, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
+                    pred_geo_feats, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt_sp, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
                     heat_t = attn_logits_14[0, 0].sigmoid()
                     heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
                 else:
                     if stage_swap:
-                        _, _, h_prompt_c = l28_cache[b]
-                        h_prompt = h_prompt_c.to(dev)
+                        _, _, _, h_pl_c, _ = l28_cache[b]
+                        h_prompt_lang = h_pl_c.to(dev)
                     else:
-                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-                        inputs = molmo_proc(images=[im_in], text=text, return_tensors="pt")
-                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                        input_ids = inputs["input_ids"][0]
-                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
-                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
-                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
-                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+                        _, _, _, h_prompt_lang, _ = _extract_states(im_in, False)
+                    h_ref_lang = None
                     pred_geo_feats = None
                     heat_t = None
 
-                # Pure L28 Language-Space Projection:
-                # When prompt is empty (Ref-Only mode), project the reference image's own L28 visual hidden states
-                # (h_ref.mean) directly into SAM 3.1's language_features space — 100% pure internal states, zero text!
-                if is_ref_only and heat_t is not None:
-                    h_lang_in = h_ref.mean(dim=0, keepdim=True)
+                # Pure Language-Space Projection:
+                # When prompt is empty (Ref-Only mode), project the reference image's own visual hidden states
+                # (h_ref_lang.mean) directly into SAM 3.1's language_features space — 100% pure internal states, zero text!
+                if is_ref_only and heat_t is not None and h_ref_lang is not None:
+                    h_lang_in = h_ref_lang.mean(dim=0, keepdim=True)
                     eff_conf_thr = min(confidence_threshold, 0.10)
                 else:
-                    h_lang_in = h_prompt
+                    h_lang_in = h_prompt_lang
                     eff_conf_thr = confidence_threshold
 
                 y_lang = (h_lang_in - d_mean_dev) @ proj_dev + t_mean_dev
