@@ -800,8 +800,21 @@ class H3SuperSAMLoader:
         return (pipe,)
 
 
-class H3SuperSAMSegment:
-    """Segments images or video frames using 100% pure internal states (Molmo-3 L28 -> SAM 3.1), with optional Reference Image."""
+def _apply_mask_expand(mask_np: np.ndarray, expand_px: int) -> np.ndarray:
+    if expand_px == 0:
+        return mask_np
+    m_t = torch.from_numpy((mask_np > 0.5).astype(np.float32))[None, None]
+    k = abs(int(expand_px)) * 2 + 1
+    pad = abs(int(expand_px))
+    if expand_px > 0:
+        out = F.max_pool2d(m_t, kernel_size=k, stride=1, padding=pad)
+    else:
+        out = 1.0 - F.max_pool2d(1.0 - m_t, kernel_size=k, stride=1, padding=pad)
+    return out[0, 0].numpy()
+
+
+class H3SuperSAMSegmentAdvanced:
+    """Advanced Super SAM segmentation node with full fine-grained controls (thresholds, Ref priority, mask expansion, resolution, and pure latent fallback)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -814,7 +827,7 @@ class H3SuperSAMSegment:
                     {
                         "default": "pessoa",
                         "multiline": True,
-                        "tooltip": "Natural language prompt in any language (EN/PT/ES/FR/DE/JA/ZH). No 32-token CLIP limit — detailed descriptions are supported natively by Molmo-3 VLM.",
+                        "tooltip": "Natural language prompt in any language (EN/PT/ES/FR/DE/JA/ZH). No 32-token CLIP limit — detailed descriptions are supported natively by Molmo-3 VLM. Leave empty for pure Reference-Only mode.",
                     },
                 ),
                 "confidence_threshold": (
@@ -824,7 +837,7 @@ class H3SuperSAMSegment:
                         "min": 0.05,
                         "max": 0.95,
                         "step": 0.05,
-                        "tooltip": "Minimum SAM 3.1 mask confidence score to keep a candidate detection. Lower (0.15-0.25) for hard/dark scenes or unusual objects.",
+                        "tooltip": "Minimum SAM 3.1 mask confidence score to keep a candidate detection. Lower (0.15-0.25) for hard/dark scenes or small objects.",
                     },
                 ),
                 "isolate_top_instance": (
@@ -854,6 +867,53 @@ class H3SuperSAMSegment:
                         "tooltip": "Minimum Molmo-3 L28 attention peak inside the matched mask required to consider the reference subject present. Set 0.0 to disable absence rejection; raise (0.45-0.60) to strictly reject camera cuts where the subject leaves the frame.",
                     },
                 ),
+                "mask_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.50,
+                        "min": 0.10,
+                        "max": 0.90,
+                        "step": 0.05,
+                        "tooltip": "Binarization threshold on SAM 3.1 mask probabilities. Lower (0.35-0.45) captures softer edges; higher (0.60-0.75) tightens mask borders.",
+                    },
+                ),
+                "mask_expand_px": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": -32,
+                        "max": 32,
+                        "step": 1,
+                        "tooltip": "Expand (>0) or erode (<0) the final mask in pixels (useful for inpainting/compositing margins).",
+                    },
+                ),
+                "target_max_size": (
+                    "INT",
+                    {
+                        "default": 768,
+                        "min": 512,
+                        "max": 1280,
+                        "step": 64,
+                        "tooltip": "Max side resolution for inference frames (output mask is always restored to original resolution). Increase to 1024 for tiny objects.",
+                    },
+                ),
+                "ref_max_size": (
+                    "INT",
+                    {
+                        "default": 384,
+                        "min": 256,
+                        "max": 768,
+                        "step": 64,
+                        "tooltip": "Max side resolution for the external reference image (384 matches Molmo-3's native SigLIP2-384 encoder).",
+                    },
+                ),
+                "use_latent_fallback": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "When prompt grounding yields no match but Molmo-3 L28 strongly detects the reference, inject Molmo3InstanceBridge's pure 256d latent pred_geo_feats directly into SAM 3.1 DETR.",
+                    },
+                ),
             },
             "optional": {
                 "reference_image": (
@@ -878,6 +938,11 @@ class H3SuperSAMSegment:
         isolate_top_instance: bool = True,
         ref_priority: float = 0.80,
         ref_presence_threshold: float = 0.35,
+        mask_threshold: float = 0.50,
+        mask_expand_px: int = 0,
+        target_max_size: int = 768,
+        ref_max_size: int = 384,
+        use_latent_fallback: bool = True,
         reference_image: torch.Tensor | None = None,
     ):
         sam3 = super_sam_pipe["sam3"]
@@ -899,9 +964,9 @@ class H3SuperSAMSegment:
         offload_after = memory_mode in ("auto", "dynamic_ram", "cpu_stream") and dev.type == "cuda"
 
         tok = molmo_proc.tokenizer
-        effective_prompt = prompt.strip()
-        if not effective_prompt and reference_image is not None:
-            effective_prompt = "object"
+        user_prompt = prompt.strip()
+        is_ref_only = (not user_prompt) and (reference_image is not None)
+        effective_prompt = "object" if is_ref_only else user_prompt
         prompt_str = " " + effective_prompt
         n_p = max(1, len(tok.encode(prompt_str, add_special_tokens=False)))
         eos_id = getattr(tok, "eos_token_id", 151645)
@@ -910,8 +975,8 @@ class H3SuperSAMSegment:
         if reference_image is not None:
             ref_np = (reference_image[0].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
             ref_pil = Image.fromarray(ref_np).convert("RGB")
-            if max(ref_pil.size) > 384:
-                sc = 384.0 / max(ref_pil.size)
+            if max(ref_pil.size) > ref_max_size:
+                sc = float(ref_max_size) / max(ref_pil.size)
                 ref_pil = ref_pil.resize((int(ref_pil.width * sc), int(ref_pil.height * sc)), Image.LANCZOS)
 
         out_masks, out_overlays, out_heats = [], [], []
@@ -922,8 +987,8 @@ class H3SuperSAMSegment:
         for b in range(B):
             frame_np = (images[b].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
             im_in = Image.fromarray(frame_np).convert("RGB")
-            if max(im_in.size) > 768:
-                sc = 768.0 / max(im_in.size)
+            if max(im_in.size) > target_max_size:
+                sc = float(target_max_size) / max(im_in.size)
                 im_in = im_in.resize((int(im_in.width * sc), int(im_in.height * sc)), Image.LANCZOS)
             frame_nps.append(frame_np)
             im_ins.append(im_in)
@@ -1030,7 +1095,17 @@ class H3SuperSAMSegment:
                     pred_geo_feats = None
                     heat_t = None
 
-                y_lang = (h_prompt - d_mean_dev) @ proj_dev + t_mean_dev
+                # Pure L28 Language-Space Projection:
+                # When prompt is empty (Ref-Only mode), project the reference image's own L28 visual hidden states
+                # (h_ref.mean) directly into SAM 3.1's language_features space — 100% pure internal states, zero text!
+                if is_ref_only and heat_t is not None:
+                    h_lang_in = h_ref.mean(dim=0, keepdim=True)
+                    eff_conf_thr = min(confidence_threshold, 0.10)
+                else:
+                    h_lang_in = h_prompt
+                    eff_conf_thr = confidence_threshold
+
+                y_lang = (h_lang_in - d_mean_dev) @ proj_dev + t_mean_dev
                 seq = torch.cat([bos_dev, y_lang], dim=0).unsqueeze(1).to(dtype=ndtype)
                 S = seq.shape[0]
                 bb_clean = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
@@ -1047,7 +1122,7 @@ class H3SuperSAMSegment:
                 pres = out["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out else 1.0
                 probs = (out["pred_logits"].sigmoid() * pres).squeeze(-1)[0]
                 masks_t = out["pred_masks"][0].sigmoid()
-                keep_idx = (probs >= confidence_threshold).nonzero(as_tuple=False).squeeze(-1)
+                keep_idx = (probs >= eff_conf_thr).nonzero(as_tuple=False).squeeze(-1)
 
                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                 if keep_idx.numel() > 0:
@@ -1072,9 +1147,7 @@ class H3SuperSAMSegment:
                             best_local = int(joint.argmax().item())
                             best_f1 = float(l28_f1[best_local].item())
                             best_mask_peak = float((cm[best_local] * heat_up).max().item())
-                            if ref_presence_threshold > 0.0 and rp > 0.0 and (
-                                best_mask_peak < ref_presence_threshold or best_f1 < 0.05
-                            ):
+                            if ref_presence_threshold > 0.0 and rp > 0.0 and best_mask_peak < ref_presence_threshold:
                                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                             else:
                                 best_q = int(keep_idx[best_local].item())
@@ -1088,7 +1161,7 @@ class H3SuperSAMSegment:
                 # If Molmo-3 L28 attention strongly found the referenced object (heat_peak >= ref_presence_threshold)
                 # but text-concept grounding produced no matching mask (e.g. prompt="" on a watch/small item),
                 # inject Molmo3InstanceBridge's predicted 256d pred_geo_feats directly into SAM 3.1 DETR!
-                if m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
+                if use_latent_fallback and m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
                     heat_peak = float(heat_t.max().item())
                     vis_thr = max(0.35, float(ref_presence_threshold))
                     if heat_peak >= vis_thr:
@@ -1101,13 +1174,16 @@ class H3SuperSAMSegment:
                         keep_v = (probs_v >= max(0.15, confidence_threshold * 0.5)).nonzero(as_tuple=False).squeeze(-1)
                         if keep_v.numel() > 0:
                             heat_up_v = F.interpolate(heat_t[None, None], size=masks_v.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
-                            cm_v = (masks_v[keep_v] > 0.5).float()
+                            cm_v = (masks_v[keep_v] > mask_threshold).float()
                             m_area_v = cm_v.sum(dim=(-2, -1)).clamp(min=1.0)
                             inter_v = (cm_v * heat_up_v[None]).sum(dim=(-2, -1))
                             f1_v = (2.0 * inter_v) / (m_area_v + heat_up_v.sum().clamp(min=1.0))
                             best_v = int(keep_v[(0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax()].item())
-                            m_low_v = (masks_v[best_v] > 0.5).float()
+                            m_low_v = (masks_v[best_v] > mask_threshold).float()
                             m_full = F.interpolate(m_low_v[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
+
+                if mask_expand_px != 0 and m_full.max() > 0.5:
+                    m_full = _apply_mask_expand(m_full, mask_expand_px)
 
                 # Build emerald overlay + amber attention visualization
                 base_f = frame_np.astype(np.float32) / 255.0
@@ -1140,14 +1216,76 @@ class H3SuperSAMSegment:
         return (torch.stack(out_masks, dim=0), torch.stack(out_overlays, dim=0), torch.stack(out_heats, dim=0))
 
 
+class H3SuperSAMSegment:
+    """Clean, plug-and-play Super SAM segmentation node (uses calibrated defaults for images, videos, 7 languages, and Reference-Image Re-ID)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "SuperSAM pipeline from Super SAM Unified Loader or Super SAM Loader."}),
+                "images": ("IMAGE", {"tooltip": "Target image or video frame batch [B, H, W, 3] to segment."}),
+                "prompt": (
+                    "STRING",
+                    {
+                        "default": "pessoa",
+                        "multiline": True,
+                        "tooltip": "Describe what to segment in any language (EN/PT/ES/FR/DE/JA/ZH) — no 32-token limit. Leave empty when using Reference Image alone.",
+                    },
+                ),
+            },
+            "optional": {
+                "reference_image": (
+                    "IMAGE",
+                    {"tooltip": "Optional external reference image of the exact person or object to isolate across crowds, poses, and camera cuts."},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MASK", "IMAGE", "IMAGE")
+    RETURN_NAMES = ("mask", "overlay_image", "attention")
+    FUNCTION = "segment"
+    CATEGORY = "SuperSAM"
+
+    def segment(
+        self,
+        super_sam_pipe: dict,
+        images: torch.Tensor,
+        prompt: str = "pessoa",
+        reference_image: torch.Tensor | None = None,
+        # Optional kwargs kept for backward compatibility with Python SuperSAMPipeline
+        confidence_threshold: float = 0.30,
+        isolate_top_instance: bool = True,
+        ref_priority: float = 0.80,
+        ref_presence_threshold: float = 0.35,
+    ):
+        return H3SuperSAMSegmentAdvanced().segment(
+            super_sam_pipe=super_sam_pipe,
+            images=images,
+            prompt=prompt,
+            confidence_threshold=confidence_threshold,
+            isolate_top_instance=isolate_top_instance,
+            ref_priority=ref_priority,
+            ref_presence_threshold=ref_presence_threshold,
+            mask_threshold=0.50,
+            mask_expand_px=0,
+            target_max_size=768,
+            ref_max_size=384,
+            use_latent_fallback=True,
+            reference_image=reference_image,
+        )
+
+
 SUPER_SAM_NODE_CLASS_MAPPINGS = {
     "H3SuperSAMUnifiedLoader": H3SuperSAMUnifiedLoader,
     "H3SuperSAMLoader": H3SuperSAMLoader,
     "H3SuperSAMSegment": H3SuperSAMSegment,
+    "H3SuperSAMSegmentAdvanced": H3SuperSAMSegmentAdvanced,
 }
 
 SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
     "H3SuperSAMUnifiedLoader": "Super SAM Unified Loader (Single File → SAM 3.1)",
     "H3SuperSAMLoader": "Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)",
-    "H3SuperSAMSegment": "Super SAM Segment (Image/Video + Ref Image)",
+    "H3SuperSAMSegment": "Super SAM Segment",
+    "H3SuperSAMSegmentAdvanced": "Super SAM Segment (Advanced)",
 }

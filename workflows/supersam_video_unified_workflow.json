@@ -95,14 +95,10 @@
         {"name": "overlay_image", "type": "IMAGE", "links": [6], "slot_index": 1},
         {"name": "attention", "type": "IMAGE", "links": [12], "slot_index": 2}
       ],
-      "title": "Super SAM Segment (Video + Multilingual / Ref-ID)",
+      "title": "Super SAM Segment",
       "properties": {"Node name for S&R": "H3SuperSAMSegment"},
       "widgets_values": [
-        "pessoa",
-        0.3,
-        true,
-        0.8,
-        0.35
+        "pessoa"
       ]
     },
     {
