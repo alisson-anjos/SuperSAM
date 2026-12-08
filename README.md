@@ -100,6 +100,13 @@ Want a Super SAM key specialized for medical imaging, industrial inspection, spe
 
 ---
 
+## Roadmap
+
+- **Molmo-3 8B → SAM 3.1:** Bring the exact same pure internal-state bridge (`Plato's Key + Molmo3InstanceBridge`) and All-in-One unified checkpoints (`BF16` & `INT8 ConvRot`) to **`Molmo-3 8B`** for even stronger visual reasoning, dense crowd Re-ID, and multilingual accuracy.
+- **v8.2 Absence-Aware Ref-ID:** Hard-negative absence training via LatentFlow (`spatial_grounding_sam3`) so attention cleanly drops to zero when the referenced subject leaves the frame across camera cuts.
+
+---
+
 ## License & Attribution
 
 - **SuperSAM code, Plato's Key, and Molmo-3 bridge:** Apache 2.0 (see [LICENSE](LICENSE)).
