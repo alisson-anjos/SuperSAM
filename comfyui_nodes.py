@@ -415,15 +415,52 @@ def _find_molmo3_config_source(meta: dict) -> str:
     return "allenai/Molmo3-4B"
 
 
+def _release_vram() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    try:
+        import comfy.model_management as mm
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+
+
+def _move_dict_tensors(d: dict, device: torch.device) -> dict:
+    return {
+        k: (v.to(device) if torch.is_tensor(v) else [x.to(device) if torch.is_tensor(x) else x for x in v] if isinstance(v, list) else v)
+        for k, v in d.items()
+    }
+
+
+def _should_stage_swap(memory_mode: str, dev: torch.device) -> bool:
+    if dev.type != "cuda":
+        return False
+    if memory_mode == "cpu_stream":
+        return True
+    if memory_mode == "dynamic_ram":
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            return free_bytes < (11 << 30)  # < 11 GiB free -> run Molmo-3 and SAM 3.1 in separate GPU stages
+        except Exception:
+            return False
+    return False
+
+
 class H3SuperSAMUnifiedLoader:
-    """Loads a SINGLE all-in-one SuperSAM checkpoint from models/checkpoints/ (Molmo-3 4B + Plato's Key + InstanceBridge + SAM 3.1)."""
+    """Loads a SINGLE all-in-one SuperSAM checkpoint from models/checkpoints/ (Molmo-3 4B + Plato's Key + InstanceBridge + SAM 3.1) with DynamicRAM support."""
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "checkpoint": (_list_unified_checkpoints(),),
-                "device": (["cuda", "cpu"], {"default": "cuda"}),
+                "memory_mode": (
+                    ["dynamic_ram", "keep_in_vram", "cpu_stream", "cpu"],
+                    {
+                        "default": "dynamic_ram",
+                        "tooltip": "dynamic_ram: keeps weights in CPU RAM when idle, uses full GPU during segmentation (or automatic stage-swap on <11GB GPUs), and frees 100% VRAM right after. keep_in_vram: stays resident on GPU. cpu_stream: always stage-swaps Molmo-3 and SAM 3.1 (~6GB VRAM peak). cpu: 0 VRAM.",
+                    },
+                ),
             },
         }
 
@@ -432,14 +469,16 @@ class H3SuperSAMUnifiedLoader:
     FUNCTION = "load"
     CATEGORY = "SuperSAM"
 
-    def load(self, checkpoint: str, device: str):
+    def load(self, checkpoint: str, memory_mode: str = "dynamic_ram"):
         from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
         _ensure_sam3_importable()
         from sam3_lib.model.sam3_image_processor import Sam3Processor
         from sam3_lib.model_builder import build_sam3_image_model
 
-        dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+        use_cuda = (memory_mode != "cpu") and torch.cuda.is_available()
+        dev = torch.device("cuda" if use_cuda else "cpu")
+        resident_dev = dev if memory_mode == "keep_in_vram" else torch.device("cpu")
         uni_path = _resolve_checkpoint_path(checkpoint)
 
         with safe_open(str(uni_path), framework="pt", device="cpu") as f:
@@ -470,9 +509,13 @@ class H3SuperSAMUnifiedLoader:
 
             with torch.no_grad():
                 vis_txt = sam3.backbone.forward_text(["visual"], device=str(dev))
-                vis_txt = {k: v.detach().clone() for k, v in vis_txt.items()}
-                bos = sam3.backbone.forward_text(["person"], device=str(dev))["language_features"][0:1, 0, :].float().detach()
+                vis_txt = {k: v.detach().to(resident_dev).clone() for k, v in vis_txt.items()}
+                bos = sam3.backbone.forward_text(["person"], device=str(dev))["language_features"][0:1, 0, :].float().detach().to(resident_dev)
                 ndtype = vis_txt["language_features"].dtype
+
+            if resident_dev.type == "cpu" and dev.type == "cuda":
+                sam3 = sam3.to("cpu")
+                _release_vram()
 
             # 2) Extract Plato's Key + optional LoRA + InstanceBridge
             def _get_pk(name: str) -> torch.Tensor:
@@ -482,8 +525,8 @@ class H3SuperSAMUnifiedLoader:
 
             R = _get_pk("R").float()
             scale = _get_pk("scale").float()
-            donor_mean = _get_pk("donor_mean").float().to(dev)
-            target_mean = _get_pk("target_mean").float().to(dev)
+            donor_mean = _get_pk("donor_mean").float().to(resident_dev)
+            target_mean = _get_pk("target_mean").float().to(resident_dev)
             lora_tensors = {k: f.get_tensor(k) for k in all_keys if k.startswith("te_lora.")}
             bridge_sd = {k[len("instance_bridge."):]: f.get_tensor(k) for k in all_keys if k.startswith("instance_bridge.")}
 
@@ -549,13 +592,13 @@ class H3SuperSAMUnifiedLoader:
                 model_sd[_strip_molmo(k)] = t
 
             molmo_model.load_state_dict(model_sd, strict=False, assign=True)
-            molmo_model = molmo_model.to(dev).eval()
+            molmo_model = molmo_model.to(resident_dev).eval()
             for p in molmo_model.parameters():
                 p.requires_grad_(False)
 
         layers = [int(x) for x in json.loads(meta.get("donor_layers", "[28]"))]
         target_layer = max(layers)
-        proj = (R * scale).to(dev)
+        proj = (R * scale).to(resident_dev)
 
         if hasattr(molmo_model, "model") and hasattr(molmo_model.model, "transformer") and hasattr(molmo_model.model.transformer, "blocks"):
             blocks, attr_name = molmo_model.model.transformer.blocks, "blocks"
@@ -567,11 +610,11 @@ class H3SuperSAMUnifiedLoader:
         if lora_tensors:
             rank = int(meta.get("lora_rank", 32))
             alpha = float(meta.get("lora_alpha", rank))
-            _inject_saved_lora(blocks, attr_name, lora_tensors, rank, alpha, dev)
+            _inject_saved_lora(blocks, attr_name, lora_tensors, rank, alpha, resident_dev)
 
         bridge = None
         if bridge_sd:
-            bridge = Molmo3InstanceBridge(donor_dim=2560, sam_dim=256, mid_dim=256).to(dev)
+            bridge = Molmo3InstanceBridge(donor_dim=2560, sam_dim=256, mid_dim=256).to(resident_dev)
             bridge.load_state_dict(bridge_sd, strict=True)
             bridge.eval()
 
@@ -590,6 +633,7 @@ class H3SuperSAMUnifiedLoader:
             "target_mean": target_mean,
             "bridge": bridge,
             "device": dev,
+            "memory_mode": memory_mode,
         }
         return (pipe,)
 
@@ -718,16 +762,59 @@ class H3SuperSAMSegment:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "super_sam_pipe": ("SUPER_SAM_PIPE",),
-                "images": ("IMAGE",),
-                "prompt": ("STRING", {"default": "pessoa", "multiline": True}),
-                "confidence_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05}),
-                "isolate_top_instance": ("BOOLEAN", {"default": True}),
-                "ref_priority": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "ref_presence_threshold": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 0.95, "step": 0.05}),
+                "super_sam_pipe": ("SUPER_SAM_PIPE", {"tooltip": "SuperSAM pipeline from Super SAM Unified Loader or Super SAM Loader."}),
+                "images": ("IMAGE", {"tooltip": "Target image or video frame batch [B, H, W, 3] to segment."}),
+                "prompt": (
+                    "STRING",
+                    {
+                        "default": "pessoa",
+                        "multiline": True,
+                        "tooltip": "Natural language prompt in any language (EN/PT/ES/FR/DE/JA/ZH). No 32-token CLIP limit — detailed descriptions are supported natively by Molmo-3 VLM.",
+                    },
+                ),
+                "confidence_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.30,
+                        "min": 0.05,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Minimum SAM 3.1 mask confidence score to keep a candidate detection. Lower (0.15-0.25) for hard/dark scenes or unusual objects.",
+                    },
+                ),
+                "isolate_top_instance": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "When Reference Image is connected, isolate ONLY the single instance matching the reference instead of returning all instances of the prompt class.",
+                    },
+                ),
+                "ref_priority": (
+                    "FLOAT",
+                    {
+                        "default": 0.80,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Balance between text prompt (0.0) and Reference Image L28 visual match (1.0). Higher values prioritize the reference image over generic prompt scores.",
+                    },
+                ),
+                "ref_presence_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.35,
+                        "min": 0.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Minimum Molmo-3 L28 attention peak inside the matched mask required to consider the reference subject present. Set 0.0 to disable absence rejection; raise (0.45-0.60) to strictly reject camera cuts where the subject leaves the frame.",
+                    },
+                ),
             },
             "optional": {
-                "reference_image": ("IMAGE",),
+                "reference_image": (
+                    "IMAGE",
+                    {"tooltip": "Optional external reference image of the exact person or object to isolate (Re-ID) across crowds, poses, and camera cuts."},
+                ),
             },
         }
 
@@ -745,7 +832,7 @@ class H3SuperSAMSegment:
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
         ref_priority: float = 0.80,
-        ref_presence_threshold: float = 0.45,
+        ref_presence_threshold: float = 0.35,
         reference_image: torch.Tensor | None = None,
     ):
         sam3 = super_sam_pipe["sam3"]
@@ -762,6 +849,9 @@ class H3SuperSAMSegment:
         t_mean = super_sam_pipe["target_mean"]
         bridge = super_sam_pipe["bridge"]
         dev = super_sam_pipe["device"]
+        memory_mode = super_sam_pipe.get("memory_mode", "keep_in_vram")
+        stage_swap = _should_stage_swap(memory_mode, dev)
+        offload_after = memory_mode in ("dynamic_ram", "cpu_stream") and dev.type == "cuda"
 
         tok = molmo_proc.tokenizer
         effective_prompt = prompt.strip()
@@ -782,125 +872,200 @@ class H3SuperSAMSegment:
         out_masks, out_overlays, out_heats = [], [], []
         B, H_orig, W_orig, _ = images.shape
 
+        # Pre-prepare resized PIL frames once
+        frame_nps, im_ins = [], []
         for b in range(B):
             frame_np = (images[b].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
-            im_pil = Image.fromarray(frame_np).convert("RGB")
-            im_in = im_pil
+            im_in = Image.fromarray(frame_np).convert("RGB")
             if max(im_in.size) > 768:
                 sc = 768.0 / max(im_in.size)
                 im_in = im_in.resize((int(im_in.width * sc), int(im_in.height * sc)), Image.LANCZOS)
+            frame_nps.append(frame_np)
+            im_ins.append(im_in)
 
-            st = sam3_proc.set_image(im_in)
-            heat_np = np.zeros((H_orig, W_orig), dtype=np.float32)
+        try:
+            # Stage 1: Run Molmo-3 L28 extraction (if stage_swap, keep SAM 3.1 in CPU RAM to cut peak VRAM!)
+            if offload_after or dev.type == "cuda":
+                molmo_model.to(dev)
+                if not stage_swap:
+                    sam3.to(dev)
+                    if bridge is not None:
+                        bridge.to(dev)
+                    vis_txt_dev = _move_dict_tensors(vis_txt, dev)
+                    bos_dev = bos.to(dev)
+                    proj_dev = proj.to(dev)
+                    d_mean_dev = d_mean.to(dev)
+                    t_mean_dev = t_mean.to(dev)
 
-            if ref_pil is not None and bridge is not None:
-                messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-                inputs = molmo_proc(images=[ref_pil, im_in], text=text, return_tensors="pt")
-                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                input_ids = inputs["input_ids"][0]
-                low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
-                eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
-                eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
-                h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
-                h_ref = h_all.index_select(0, low_pos[:196])
-                h_tgt = h_all.index_select(0, low_pos[196:392])
-                h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
-
-                bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
-                bb_v.update(vis_txt)
-                _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
-                _, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
-                heat_t = attn_logits_14[0, 0].sigmoid()
-                heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
-            else:
-                messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-                inputs = molmo_proc(images=[im_in], text=text, return_tensors="pt")
-                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                input_ids = inputs["input_ids"][0]
-                eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
-                eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
-                h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
-                h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
-                heat_t = None
-
-            y_lang = (h_prompt - d_mean) @ proj + t_mean
-            seq = torch.cat([bos, y_lang], dim=0).unsqueeze(1).to(dtype=ndtype)
-            S = seq.shape[0]
-            bb_clean = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
-            bb_clean["language_features"] = seq
-            bb_clean["language_mask"] = torch.zeros((1, S), dtype=torch.bool, device=dev)
-            bb_clean["language_embeds"] = seq
-            out = sam3.forward_grounding(
-                backbone_out=bb_clean,
-                find_input=sam3_proc.find_stage,
-                geometric_prompt=sam3._get_dummy_prompt(),
-                find_target=None,
-            )
-
-            pres = out["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out else 1.0
-            probs = (out["pred_logits"].sigmoid() * pres).squeeze(-1)[0]
-            masks_t = out["pred_masks"][0].sigmoid()
-            keep_idx = (probs >= confidence_threshold).nonzero(as_tuple=False).squeeze(-1)
-
-            if keep_idx.numel() > 0:
-                if heat_t is not None and isolate_top_instance:
-                    heat_peak = float(heat_t.max().item())
-                    if ref_presence_threshold > 0.0 and heat_peak < ref_presence_threshold:
-                        # Reference subject/object is absent from this frame (e.g. camera cut to another person)
-                        m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+            l28_cache: list[tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]] = []
+            if stage_swap:
+                for b in range(B):
+                    im_in = im_ins[b]
+                    if ref_pil is not None and bridge is not None:
+                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                        inputs = molmo_proc(images=[ref_pil, im_in], text=text, return_tensors="pt")
+                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                        input_ids = inputs["input_ids"][0]
+                        low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
+                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                        h_ref = h_all.index_select(0, low_pos[:196]).cpu()
+                        h_tgt = h_all.index_select(0, low_pos[196:392]).cpu()
+                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1].cpu()
+                        l28_cache.append((h_ref, h_tgt, h_prompt))
                     else:
-                        heat_up = F.interpolate(heat_t[None, None], size=masks_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
-                        cm = (masks_t[keep_idx] > 0.5).float()
-                        m_area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
-                        inter = (cm * heat_up[None]).sum(dim=(-2, -1))
-                        l28_f1 = (2.0 * inter) / (m_area + heat_up.sum().clamp(min=1.0))
-                        rp = float(max(0.0, min(1.0, ref_priority)))
-                        p_k = probs[keep_idx]
-                        if rp <= 0.0:
-                            joint = p_k
-                        elif rp >= 1.0:
-                            joint = l28_f1
-                        else:
-                            joint = (1.0 - rp) * p_k + rp * l28_f1
-                        best_local = int(joint.argmax().item())
-                        best_f1 = float(l28_f1[best_local].item())
-                        best_in_mask_heat = float((inter[best_local] / m_area[best_local]).item())
-                        if ref_presence_threshold > 0.0 and rp > 0.0 and (
-                            best_f1 < (ref_presence_threshold * 0.35) or best_in_mask_heat < (ref_presence_threshold * 0.40)
-                        ):
+                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                        inputs = molmo_proc(images=[im_in], text=text, return_tensors="pt")
+                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                        input_ids = inputs["input_ids"][0]
+                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1].cpu()
+                        l28_cache.append((None, None, h_prompt))
+                # Offload Molmo-3 to CPU RAM before loading SAM 3.1 onto GPU!
+                molmo_model.to("cpu")
+                _release_vram()
+                sam3.to(dev)
+                if bridge is not None:
+                    bridge.to(dev)
+                vis_txt_dev = _move_dict_tensors(vis_txt, dev)
+                bos_dev = bos.to(dev)
+                proj_dev = proj.to(dev)
+                d_mean_dev = d_mean.to(dev)
+                t_mean_dev = t_mean.to(dev)
+
+            for b in range(B):
+                frame_np = frame_nps[b]
+                im_in = im_ins[b]
+                st = sam3_proc.set_image(im_in)
+                heat_np = np.zeros((H_orig, W_orig), dtype=np.float32)
+
+                if ref_pil is not None and bridge is not None:
+                    if stage_swap:
+                        h_ref_c, h_tgt_c, h_prompt_c = l28_cache[b]
+                        h_ref, h_tgt, h_prompt = h_ref_c.to(dev), h_tgt_c.to(dev), h_prompt_c.to(dev)
+                    else:
+                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                        inputs = molmo_proc(images=[ref_pil, im_in], text=text, return_tensors="pt")
+                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                        input_ids = inputs["input_ids"][0]
+                        low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
+                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                        h_ref = h_all.index_select(0, low_pos[:196])
+                        h_tgt = h_all.index_select(0, low_pos[196:392])
+                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+
+                    bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                    bb_v.update(vis_txt_dev)
+                    _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
+                    _, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
+                    heat_t = attn_logits_14[0, 0].sigmoid()
+                    heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
+                else:
+                    if stage_swap:
+                        _, _, h_prompt_c = l28_cache[b]
+                        h_prompt = h_prompt_c.to(dev)
+                    else:
+                        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                        text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                        inputs = molmo_proc(images=[im_in], text=text, return_tensors="pt")
+                        inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                        input_ids = inputs["input_ids"][0]
+                        eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                        eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                        h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                        h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+                    heat_t = None
+
+                y_lang = (h_prompt - d_mean_dev) @ proj_dev + t_mean_dev
+                seq = torch.cat([bos_dev, y_lang], dim=0).unsqueeze(1).to(dtype=ndtype)
+                S = seq.shape[0]
+                bb_clean = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                bb_clean["language_features"] = seq
+                bb_clean["language_mask"] = torch.zeros((1, S), dtype=torch.bool, device=dev)
+                bb_clean["language_embeds"] = seq
+                out = sam3.forward_grounding(
+                    backbone_out=bb_clean,
+                    find_input=sam3_proc.find_stage,
+                    geometric_prompt=sam3._get_dummy_prompt(),
+                    find_target=None,
+                )
+
+                pres = out["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out else 1.0
+                probs = (out["pred_logits"].sigmoid() * pres).squeeze(-1)[0]
+                masks_t = out["pred_masks"][0].sigmoid()
+                keep_idx = (probs >= confidence_threshold).nonzero(as_tuple=False).squeeze(-1)
+
+                if keep_idx.numel() > 0:
+                    if heat_t is not None and isolate_top_instance:
+                        heat_peak = float(heat_t.max().item())
+                        if ref_presence_threshold > 0.0 and heat_peak < ref_presence_threshold:
                             m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                         else:
-                            best_q = int(keep_idx[best_local].item())
-                            m_low = (masks_t[best_q] > 0.5).float()
-                            m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
+                            heat_up = F.interpolate(heat_t[None, None], size=masks_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                            cm = (masks_t[keep_idx] > 0.5).float()
+                            m_area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
+                            inter = (cm * heat_up[None]).sum(dim=(-2, -1))
+                            l28_f1 = (2.0 * inter) / (m_area + heat_up.sum().clamp(min=1.0))
+                            rp = float(max(0.0, min(1.0, ref_priority)))
+                            p_k = probs[keep_idx]
+                            if rp <= 0.0:
+                                joint = p_k
+                            elif rp >= 1.0:
+                                joint = l28_f1
+                            else:
+                                joint = (1.0 - rp) * p_k + rp * l28_f1
+                            best_local = int(joint.argmax().item())
+                            best_f1 = float(l28_f1[best_local].item())
+                            best_mask_peak = float((cm[best_local] * heat_up).max().item())
+                            if ref_presence_threshold > 0.0 and rp > 0.0 and (
+                                best_mask_peak < ref_presence_threshold or best_f1 < 0.05
+                            ):
+                                m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+                            else:
+                                best_q = int(keep_idx[best_local].item())
+                                m_low = (masks_t[best_q] > 0.5).float()
+                                m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
+                    else:
+                        m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
+                        m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
                 else:
-                    m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
-                    m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
-            else:
-                m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+                    m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
 
-            # Build emerald overlay + amber attention visualization
-            base_f = frame_np.astype(np.float32) / 255.0
-            overlay = base_f.copy()
-            m_bool = m_full > 0.5
-            if m_bool.any():
-                emerald = np.array([16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0], dtype=np.float32)
-                overlay[m_bool] = overlay[m_bool] * 0.52 + emerald * 0.48
+                # Build emerald overlay + amber attention visualization
+                base_f = frame_np.astype(np.float32) / 255.0
+                overlay = base_f.copy()
+                m_bool = m_full > 0.5
+                if m_bool.any():
+                    emerald = np.array([16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0], dtype=np.float32)
+                    overlay[m_bool] = overlay[m_bool] * 0.52 + emerald * 0.48
 
-            heat_vis = base_f.copy()
-            if heat_np.max() > 0.01:
-                h_rgb = np.zeros_like(base_f)
-                h_rgb[..., 0] = np.clip(heat_np * 2.0, 0, 1)
-                h_rgb[..., 1] = np.clip(heat_np * 2.0 - 0.5, 0, 1)
-                h_rgb[..., 2] = 0.23 * (1.0 - heat_np)
-                a = 0.55 * heat_np[..., None]
-                heat_vis = np.clip(base_f * (1.0 - a) + h_rgb * a, 0, 1)
+                heat_vis = base_f.copy()
+                if heat_np.max() > 0.01:
+                    h_rgb = np.zeros_like(base_f)
+                    h_rgb[..., 0] = np.clip(heat_np * 2.0, 0, 1)
+                    h_rgb[..., 1] = np.clip(heat_np * 2.0 - 0.5, 0, 1)
+                    h_rgb[..., 2] = 0.23 * (1.0 - heat_np)
+                    a = 0.55 * heat_np[..., None]
+                    heat_vis = np.clip(base_f * (1.0 - a) + h_rgb * a, 0, 1)
 
-            out_masks.append(torch.from_numpy(m_full))
-            out_overlays.append(torch.from_numpy(overlay))
-            out_heats.append(torch.from_numpy(heat_vis))
+                out_masks.append(torch.from_numpy(m_full))
+                out_overlays.append(torch.from_numpy(overlay))
+                out_heats.append(torch.from_numpy(heat_vis))
+        finally:
+            if offload_after:
+                molmo_model.to("cpu")
+                sam3.to("cpu")
+                if bridge is not None:
+                    bridge.to("cpu")
+                _release_vram()
 
         return (torch.stack(out_masks, dim=0), torch.stack(out_overlays, dim=0), torch.stack(out_heats, dim=0))
 

@@ -17,7 +17,7 @@
       "properties": {"Node name for S&R": "H3SuperSAMUnifiedLoader"},
       "widgets_values": [
         "supersam_v81_molmo3_4b_int8_convrot_sam31.safetensors",
-        "cuda"
+        "dynamic_ram"
       ]
     },
     {
@@ -88,7 +88,7 @@
         0.3,
         true,
         0.8,
-        0.45
+        0.35
       ]
     },
     {
