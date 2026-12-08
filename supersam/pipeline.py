@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from comfyui_nodes import H3SuperSAMLoader, H3SuperSAMSegment
+from comfyui_nodes import H3SuperSAMLoader, H3SuperSAMSegment, H3SuperSAMUnifiedLoader
 
 
 class SuperSAMPipeline:
@@ -21,20 +21,38 @@ class SuperSAMPipeline:
 
     def __init__(
         self,
-        sam3_checkpoint: str | Path,
-        platos_key: str | Path,
+        sam3_checkpoint: str | Path | None = None,
+        platos_key: str | Path | None = None,
         molmo3_model_path: str | Path = "allenai/Molmo3-4B",
         device: str = "cuda",
+        unified_checkpoint: str | Path | None = None,
+        memory_mode: str = "dynamic_ram",
     ):
-        loader = H3SuperSAMLoader()
-        (self._pipe,) = loader.load(
-            sam3_checkpoint=str(sam3_checkpoint),
-            molmo3_model=str(molmo3_model_path),
-            platos_key="",
-            device=device,
-            custom_key_path=str(platos_key),
-        )
+        if unified_checkpoint is not None:
+            loader = H3SuperSAMUnifiedLoader()
+            (self._pipe,) = loader.load(
+                checkpoint=str(unified_checkpoint),
+                memory_mode=memory_mode,
+            )
+        else:
+            loader = H3SuperSAMLoader()
+            (self._pipe,) = loader.load(
+                sam3_checkpoint=str(sam3_checkpoint),
+                molmo3_model=str(molmo3_model_path),
+                platos_key="",
+                device=device,
+                custom_key_path=str(platos_key),
+            )
         self._segmenter = H3SuperSAMSegment()
+
+    @classmethod
+    def from_unified(
+        cls,
+        checkpoint: str | Path,
+        memory_mode: str = "dynamic_ram",
+    ) -> "SuperSAMPipeline":
+        """Load an All-in-One unified SuperSAM checkpoint (Molmo-3 + Plato's Key + Bridge + SAM 3.1)."""
+        return cls(unified_checkpoint=checkpoint, memory_mode=memory_mode)
 
     def segment(
         self,

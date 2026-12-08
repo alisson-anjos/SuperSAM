@@ -81,16 +81,30 @@ pip install -e .
 from PIL import Image
 from supersam import SuperSAMPipeline
 
-pipe = SuperSAMPipeline(
-    sam3_checkpoint="/path/to/sam3.1_multiplex_fp16.safetensors",
-    platos_key="/path/to/molmo3_4b_to_sam31_v81_universal.safetensors",
-    molmo3_model_path="allenai/Molmo3-4B",
+# Recommended: load the All-in-One unified checkpoint (DynamicRAM / Stage-Swap)
+pipe = SuperSAMPipeline.from_unified(
+    "/path/to/supersam_molmo3_4b_int8_convrot.safetensors",
+    memory_mode="dynamic_ram",
 )
+
+# 1) Single image (multilingual prompt + optional reference image)
 res = pipe.segment(
     images=Image.open("group.png"),
     prompt="pessoa",
     reference_image=Image.open("ref_person.png"),
+    ref_priority=0.80,
+    ref_presence_threshold=0.35,
 )
+# res["masks"] -> [1, H, W], res["overlays"] -> [1, H, W, 3], res["attention"] -> [1, H, W, 3]
+
+# 2) Video (pass a list of PIL frames — constant VRAM streaming, any length!)
+video_frames = [Image.open(f"frames/f_{i:04d}.jpg") for i in range(60)]
+vid_res = pipe.segment(
+    images=video_frames,
+    prompt="pessoa",
+    reference_image=Image.open("ref_person.png"),
+)
+# vid_res["masks"] -> [60, H, W], vid_res["overlays"] -> [60, H, W, 3]
 ```
 
 ### 2. ComfyUI Custom Nodes (Recommended: Unified Single-File Checkpoint)
