@@ -437,17 +437,18 @@ def _should_stage_swap(memory_mode: str, dev: torch.device) -> bool:
         return False
     if memory_mode == "cpu_stream":
         return True
-    if memory_mode == "dynamic_ram":
+    if memory_mode in ("auto", "dynamic_ram"):
         try:
             free_bytes, _ = torch.cuda.mem_get_info(dev)
-            return free_bytes < (11 << 30)  # < 11 GiB free -> run Molmo-3 and SAM 3.1 in separate GPU stages
+            threshold_gb = 16 if memory_mode == "auto" else 11
+            return free_bytes < (threshold_gb << 30)
         except Exception:
             return False
     return False
 
 
 class H3SuperSAMUnifiedLoader:
-    """Loads a SINGLE all-in-one SuperSAM checkpoint from models/checkpoints/ (Molmo-3 4B + Plato's Key + InstanceBridge + SAM 3.1) with DynamicRAM support."""
+    """Loads a SINGLE all-in-one SuperSAM checkpoint from models/checkpoints/ (Molmo-3 4B + Plato's Key + InstanceBridge + SAM 3.1) with automatic DynamicRAM."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -455,10 +456,10 @@ class H3SuperSAMUnifiedLoader:
             "required": {
                 "checkpoint": (_list_unified_checkpoints(),),
                 "memory_mode": (
-                    ["dynamic_ram", "keep_in_vram", "cpu_stream", "cpu"],
+                    ["auto", "dynamic_ram", "keep_in_vram", "cpu_stream", "cpu"],
                     {
-                        "default": "dynamic_ram",
-                        "tooltip": "dynamic_ram: keeps weights in CPU RAM when idle, uses full GPU during segmentation (or automatic stage-swap on <11GB GPUs), and frees 100% VRAM right after. keep_in_vram: stays resident on GPU. cpu_stream: always stage-swaps Molmo-3 and SAM 3.1 (~6GB VRAM peak). cpu: 0 VRAM.",
+                        "default": "auto",
+                        "tooltip": "auto: inspects available GPU VRAM and picks full-GPU DynamicRAM on 16GB+ GPUs or automatic Stage-Swap (~6.3GB peak VRAM) on 8-16GB GPUs, always freeing 100% VRAM right after segmentation. keep_in_vram: stays resident on GPU. cpu_stream: always stage-swaps Molmo-3 and SAM 3.1. cpu: 0 VRAM.",
                     },
                 ),
             },
@@ -469,7 +470,7 @@ class H3SuperSAMUnifiedLoader:
     FUNCTION = "load"
     CATEGORY = "SuperSAM"
 
-    def load(self, checkpoint: str, memory_mode: str = "dynamic_ram"):
+    def load(self, checkpoint: str, memory_mode: str = "auto"):
         from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
         _ensure_sam3_importable()
@@ -819,7 +820,7 @@ class H3SuperSAMSegment:
         }
 
     RETURN_TYPES = ("MASK", "IMAGE", "IMAGE")
-    RETURN_NAMES = ("mask", "overlay_image", "l28_attention")
+    RETURN_NAMES = ("mask", "overlay_image", "attention")
     FUNCTION = "segment"
     CATEGORY = "SuperSAM"
 
@@ -851,7 +852,7 @@ class H3SuperSAMSegment:
         dev = super_sam_pipe["device"]
         memory_mode = super_sam_pipe.get("memory_mode", "keep_in_vram")
         stage_swap = _should_stage_swap(memory_mode, dev)
-        offload_after = memory_mode in ("dynamic_ram", "cpu_stream") and dev.type == "cuda"
+        offload_after = memory_mode in ("auto", "dynamic_ram", "cpu_stream") and dev.type == "cuda"
 
         tok = molmo_proc.tokenizer
         effective_prompt = prompt.strip()

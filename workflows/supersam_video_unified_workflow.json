@@ -17,7 +17,7 @@
       "properties": {"Node name for S&R": "H3SuperSAMUnifiedLoader"},
       "widgets_values": [
         "supersam_v81_molmo3_4b_int8_convrot_sam31.safetensors",
-        "dynamic_ram"
+        "auto"
       ]
     },
     {
@@ -93,7 +93,7 @@
       "outputs": [
         {"name": "mask", "type": "MASK", "links": [5], "slot_index": 0},
         {"name": "overlay_image", "type": "IMAGE", "links": [6], "slot_index": 1},
-        {"name": "l28_attention", "type": "IMAGE", "links": [12], "slot_index": 2}
+        {"name": "attention", "type": "IMAGE", "links": [12], "slot_index": 2}
       ],
       "title": "Super SAM Segment (Video + Multilingual / Ref-ID)",
       "properties": {"Node name for S&R": "H3SuperSAMSegment"},
@@ -212,7 +212,7 @@
       "outputs": [
         {"name": "VIDEO", "type": "VIDEO", "links": [16], "slot_index": 0}
       ],
-      "title": "Create L28 Attention Video (Original FPS)",
+      "title": "Create Attention Video (Original FPS)",
       "properties": {"Node name for S&R": "CreateVideo"},
       "widgets_values": [30, "auto", "auto", "auto", "auto"]
     },
@@ -230,9 +230,9 @@
       "outputs": [
         {"name": "video", "type": "VIDEO", "links": null}
       ],
-      "title": "Save L28 Attention Video",
+      "title": "Save Attention Video",
       "properties": {"Node name for S&R": "SaveVideo"},
-      "widgets_values": ["video/SuperSAM_l28_attention", "auto", "auto"]
+      "widgets_values": ["video/SuperSAM_attention", "auto", "auto"]
     }
   ],
   "links": [

@@ -26,7 +26,7 @@ class SuperSAMPipeline:
         molmo3_model_path: str | Path = "allenai/Molmo3-4B",
         device: str = "cuda",
         unified_checkpoint: str | Path | None = None,
-        memory_mode: str = "dynamic_ram",
+        memory_mode: str = "auto",
     ):
         if unified_checkpoint is not None:
             loader = H3SuperSAMUnifiedLoader()
@@ -49,7 +49,7 @@ class SuperSAMPipeline:
     def from_unified(
         cls,
         checkpoint: str | Path,
-        memory_mode: str = "dynamic_ram",
+        memory_mode: str = "auto",
     ) -> "SuperSAMPipeline":
         """Load an All-in-One unified SuperSAM checkpoint (Molmo-3 + Plato's Key + Bridge + SAM 3.1)."""
         return cls(unified_checkpoint=checkpoint, memory_mode=memory_mode)
