@@ -109,12 +109,21 @@ class Molmo3InstanceBridge(nn.Module):
 
 
 def _ensure_sam3_importable():
-    """Locate sam3_lib from sibling comfyui-sam3 custom node if not already on sys.path."""
-    custom_nodes_dir = Path(__file__).resolve().parent.parent
-    for cand in (
-        custom_nodes_dir / "comfyui-sam3" / "nodes",
-        custom_nodes_dir / "comfyui-sam3",
-    ):
+    """Locate sam3_lib from sibling comfyui-sam3 custom node or SAM3_LIB_PATH if not already on sys.path."""
+    candidates: list[Path] = []
+    if os.environ.get("SAM3_LIB_PATH"):
+        candidates.append(Path(os.environ["SAM3_LIB_PATH"]))
+    for base in (Path(__file__).parent.parent, Path(__file__).resolve().parent.parent, Path.home() / "tools" / "ComfyUI" / "custom_nodes"):
+        candidates.append(base / "comfyui-sam3" / "nodes")
+        candidates.append(base / "comfyui-sam3")
+    if folder_paths is not None:
+        try:
+            for cn in folder_paths.get_folder_paths("custom_nodes"):
+                candidates.append(Path(cn) / "comfyui-sam3" / "nodes")
+                candidates.append(Path(cn) / "comfyui-sam3")
+        except Exception:
+            pass
+    for cand in candidates:
         if cand.is_dir() and str(cand) not in sys.path:
             sys.path.insert(0, str(cand))
     if "iopath" not in sys.modules:
@@ -352,7 +361,10 @@ class H3SuperSAMSegment:
         dev = super_sam_pipe["device"]
 
         tok = molmo_proc.tokenizer
-        prompt_str = " " + prompt.strip()
+        effective_prompt = prompt.strip()
+        if not effective_prompt and reference_image is not None:
+            effective_prompt = "object"
+        prompt_str = " " + effective_prompt
         n_p = max(1, len(tok.encode(prompt_str, add_special_tokens=False)))
         eos_id = getattr(tok, "eos_token_id", 151645)
 
