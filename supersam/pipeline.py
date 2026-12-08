@@ -29,7 +29,7 @@ class SuperSAMPipeline:
         loader = H3SuperSAMLoader()
         (self._pipe,) = loader.load(
             sam3_checkpoint=str(sam3_checkpoint),
-            molmo3_model_path=str(molmo3_model_path),
+            molmo3_model=str(molmo3_model_path),
             platos_key="",
             device=device,
             custom_key_path=str(platos_key),
@@ -43,6 +43,8 @@ class SuperSAMPipeline:
         reference_image: Image.Image | None = None,
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
+        ref_priority: float = 0.80,
+        ref_presence_threshold: float = 0.45,
     ) -> dict[str, np.ndarray]:
         """Segment a single PIL image or list of PIL frames.
 
@@ -67,6 +69,8 @@ class SuperSAMPipeline:
             prompt=prompt,
             confidence_threshold=confidence_threshold,
             isolate_top_instance=isolate_top_instance,
+            ref_priority=ref_priority,
+            ref_presence_threshold=ref_presence_threshold,
             reference_image=ref_t,
         )
         return {

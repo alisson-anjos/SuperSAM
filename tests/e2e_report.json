@@ -1,0 +1,98 @@
+{
+  "multilingual_text_only": [
+    {
+      "lang": "EN",
+      "prompt": "man in yellow jacket",
+      "mask_cov": 0.26923,
+      "pass": true
+    },
+    {
+      "lang": "EN",
+      "prompt": "glasses",
+      "mask_cov": 0.00444,
+      "pass": true
+    },
+    {
+      "lang": "PT",
+      "prompt": "homem de jaqueta amarela",
+      "mask_cov": 0.22723,
+      "pass": true
+    },
+    {
+      "lang": "PT",
+      "prompt": "óculos",
+      "mask_cov": 0.00442,
+      "pass": true
+    },
+    {
+      "lang": "PT",
+      "prompt": "pessoa",
+      "mask_cov": 0.42478,
+      "pass": true
+    },
+    {
+      "lang": "ES",
+      "prompt": "cabello",
+      "mask_cov": 0.09039,
+      "pass": true
+    },
+    {
+      "lang": "FR",
+      "prompt": "visage",
+      "mask_cov": 0.16228,
+      "pass": true
+    },
+    {
+      "lang": "DE",
+      "prompt": "Brille",
+      "mask_cov": 0.00445,
+      "pass": true
+    },
+    {
+      "lang": "JA",
+      "prompt": "顔",
+      "mask_cov": 0.16254,
+      "pass": true
+    }
+  ],
+  "ref_plus_text": [
+    {
+      "case": "group_yellow_man",
+      "mask_cov": 0.14944,
+      "pass": true
+    },
+    {
+      "case": "honey_jar",
+      "mask_cov": 0.13339,
+      "pass": true
+    }
+  ],
+  "ref_only_no_text": [
+    {
+      "case": "group_yellow_man_empty_prompt",
+      "mask_cov": 0.99894
+    },
+    {
+      "case": "honey_jar_empty_prompt",
+      "mask_cov": 0.99595
+    }
+  ],
+  "video_batch": {
+    "frames": 8,
+    "non_empty": 8,
+    "shape": [
+      8,
+      360,
+      640
+    ],
+    "pass": true
+  },
+  "python_api": {
+    "mask_shape": [
+      1,
+      1632,
+      2464
+    ],
+    "pass": true
+  }
+}

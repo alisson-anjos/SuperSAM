@@ -16,7 +16,7 @@
       "properties": {"Node name for S&R": "H3SuperSAMLoader"},
       "widgets_values": [
         "sam3.1_multiplex_fp16.safetensors",
-        "/mnt/c/Models/Molmo3-4B",
+        "Molmo3-4B",
         "molmo3_4b_to_sam31_v81_universal.safetensors",
         "cuda",
         ""
@@ -73,7 +73,7 @@
         {"name": "l28_attention", "type": "IMAGE", "links": [6], "slot_index": 2}
       ],
       "properties": {"Node name for S&R": "H3SuperSAMSegment"},
-      "widgets_values": ["homem de jaqueta amarela", 0.30, true]
+      "widgets_values": ["homem de jaqueta amarela", 0.30, true, 0.80, 0.30]
     },
     {
       "id": 5,

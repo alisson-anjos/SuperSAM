@@ -42,7 +42,7 @@ def main():
     loader = H3SuperSAMLoader()
     (pipe,) = loader.load(
         sam3_checkpoint=SAM3_CKPT,
-        molmo3_model_path=MOLMO_PATH,
+        molmo3_model=MOLMO_PATH,
         platos_key="",
         device="cuda",
         custom_key_path=KEY_V81,

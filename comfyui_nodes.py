@@ -42,6 +42,72 @@ LORA_PATTERN = (
 )
 
 
+_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+
+def _regular_hadamard(rot_size: int, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    key = (rot_size, str(device), dtype)
+    cached = _HADAMARD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    r4 = torch.tensor(
+        [
+            [1.0, 1.0, 1.0, -1.0],
+            [1.0, 1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0, 1.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    ) * 0.5
+    mat = r4
+    while mat.shape[0] < rot_size:
+        mat = torch.kron(mat, r4)
+    mat = mat.to(dtype=dtype).contiguous()
+    _HADAMARD_CACHE[key] = mat
+    return mat
+
+
+class _ConvRotInt8Linear(nn.Module):
+    """Self-contained INT8 ConvRot linear layer (hardware W8A8 torch._int_mm + regular Hadamard rotation)."""
+
+    def __init__(self, in_features: int, out_features: int, rot_size: int = 256, has_bias: bool = False, use_convrot: bool = True):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rot_size = rot_size
+        self.use_convrot = use_convrot
+        self.register_buffer("weight", torch.empty((out_features, in_features), dtype=torch.int8))
+        self.register_buffer("weight_scale", torch.ones((out_features, 1), dtype=torch.float32))
+        if has_bias:
+            self.register_buffer("bias", torch.zeros((out_features,), dtype=torch.bfloat16))
+        else:
+            self.bias = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        if self.use_convrot and (orig_shape[-1] % self.rot_size == 0):
+            h = _regular_hadamard(self.rot_size, x.device, x.dtype)
+            x_rot = torch.matmul(x.reshape(-1, orig_shape[-1] // self.rot_size, self.rot_size), h).reshape(orig_shape)
+        else:
+            x_rot = x
+        x2d = x_rot.reshape(-1, orig_shape[-1])
+        m, k = x2d.shape
+        n = self.weight.shape[0]
+        if x2d.is_cuda and m >= 16 and (k % 8 == 0) and (n % 8 == 0) and hasattr(torch, "_int_mm"):
+            x_absmax = x2d.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+            x_scale = (x_absmax / 127.0).float()
+            x_i8 = (x2d.float() / x_scale).round().clamp(-127, 127).to(torch.int8)
+            out_i32 = torch._int_mm(x_i8, self.weight.t())
+            out = (out_i32.float() * x_scale * self.weight_scale.t().float()).to(x_rot.dtype)
+        else:
+            w = self.weight.to(dtype=x_rot.dtype) * self.weight_scale.to(dtype=x_rot.dtype)
+            out = F.linear(x2d, w)
+        if self.bias is not None:
+            out = out + self.bias.to(dtype=out.dtype)
+        return out.reshape(*orig_shape[:-1], n)
+
+
 class _LoRALinear(nn.Module):
     def __init__(self, base: nn.Linear, rank: int, alpha: float):
         super().__init__()
@@ -178,22 +244,354 @@ def _forward_capture_layer(molmo_model, blocks, target_layer: int, **kwargs) -> 
     return captured["h"]
 
 
-def _list_platos_keys() -> list[str]:
-    found = []
+def _models_base_dir() -> Path | None:
+    if folder_paths is not None:
+        md = getattr(folder_paths, "models_dir", None)
+        if md and Path(md).is_dir():
+            return Path(md)
+    cand = Path.cwd() / "models"
+    return cand if cand.is_dir() else None
+
+
+def _molmo_model_roots() -> list[Path]:
+    roots: list[Path] = []
+    if folder_paths is not None:
+        for key in ("LLM", "text_encoders", "clip"):
+            try:
+                for p in folder_paths.get_folder_paths(key):
+                    pp = Path(p)
+                    if pp.is_dir() and pp not in roots:
+                        roots.append(pp)
+            except Exception:
+                pass
+    base = _models_base_dir()
+    if base is not None:
+        for sub in ("LLM", "text_encoders", "clip"):
+            pp = base / sub
+            if pp.is_dir() and pp not in roots:
+                roots.append(pp)
+    return roots
+
+
+def _list_molmo_models() -> list[str]:
+    """Discover local HuggingFace model folders (config.json) inside ComfyUI's LLM / text_encoders folders + HF preset."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for root in _molmo_model_roots():
+        try:
+            for item in sorted(root.iterdir()):
+                if item.name.startswith("."):
+                    continue
+                if item.is_dir():
+                    if (item / "config.json").is_file():
+                        if item.name not in seen:
+                            seen.add(item.name)
+                            found.append(item.name)
+                    else:
+                        for sub in sorted(item.iterdir()):
+                            if sub.is_dir() and (sub / "config.json").is_file():
+                                rel = f"{item.name}/{sub.name}"
+                                if rel not in seen:
+                                    seen.add(rel)
+                                    found.append(rel)
+        except Exception:
+            pass
+    # Prioritize Molmo3 / Molmo models at the top of the dropdown
+    found.sort(key=lambda s: (0 if "molmo3" in s.lower() else (1 if "molmo" in s.lower() else 2), s.lower()))
+    preset = "hf:allenai/Molmo3-4B"
+    if preset not in seen:
+        found.append(preset)
+    return found
+
+
+def _resolve_molmo_model(selection: str) -> str:
+    sel = (selection or "").strip()
+    if sel.startswith("hf:"):
+        return sel[3:].strip()
+    if os.path.isabs(sel) and os.path.exists(sel):
+        return sel
+    for root in _molmo_model_roots():
+        cand = root / sel
+        if cand.exists():
+            return str(cand)
+    return sel
+
+
+def _platos_key_roots() -> list[Path]:
+    roots: list[Path] = []
     if KEYS_DIR.is_dir():
-        found = sorted(str(p.relative_to(KEYS_DIR)) for p in KEYS_DIR.rglob("*.safetensors"))
+        roots.append(KEYS_DIR)
+    base = _models_base_dir()
+    if base is not None:
+        for sub in ("platos_keys", "clip_projections"):
+            pp = base / sub
+            if pp.is_dir() and pp not in roots:
+                roots.append(pp)
+    return roots
+
+
+def _list_platos_keys() -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for root in _platos_key_roots():
+        try:
+            for p in sorted(root.rglob("*.safetensors")):
+                if p.name.startswith("."):
+                    continue
+                rel = str(p.relative_to(root))
+                if rel not in seen:
+                    seen.add(rel)
+                    found.append(rel)
+        except Exception:
+            pass
+    found.sort(key=lambda s: (0 if ("sam31" in s.lower() or "supersam" in s.lower() or "molmo3" in s.lower()) else 1, s.lower()))
     return found or ["(use custom_key_path)"]
+
+
+def _resolve_platos_key(selection: str, custom_key_path: str = "") -> Path:
+    if custom_key_path and custom_key_path.strip():
+        return Path(custom_key_path.strip())
+    sel = (selection or "").strip()
+    if os.path.isabs(sel) and Path(sel).exists():
+        return Path(sel)
+    for root in _platos_key_roots():
+        cand = root / sel
+        if cand.is_file():
+            return cand
+    return KEYS_DIR / sel
 
 
 def _list_checkpoints() -> list[str]:
     if folder_paths is not None:
         try:
-            ckpts = folder_paths.get_filename_list("checkpoints")
+            ckpts = list(folder_paths.get_filename_list("checkpoints"))
             if ckpts:
+                ckpts.sort(key=lambda s: (0 if "sam3" in s.lower() else 1, s.lower()))
                 return ckpts
         except Exception:
             pass
     return ["sam3.1_multiplex_fp16.safetensors"]
+
+
+def _list_unified_checkpoints() -> list[str]:
+    """List unified all-in-one SuperSAM checkpoints directly from ComfyUI's models/checkpoints/."""
+    if folder_paths is not None:
+        try:
+            ckpts = list(folder_paths.get_filename_list("checkpoints"))
+            if ckpts:
+                ckpts.sort(
+                    key=lambda s: (
+                        0 if "supersam" in s.lower() else (1 if "sam3" in s.lower() else 2),
+                        s.lower(),
+                    )
+                )
+                return ckpts
+        except Exception:
+            pass
+    return ["supersam_v81_molmo3_4b_int8_convrot_sam31.safetensors"]
+
+
+def _resolve_checkpoint_path(checkpoint_name: str) -> Path:
+    sel = (checkpoint_name or "").strip()
+    if os.path.isabs(sel) and Path(sel).is_file():
+        return Path(sel)
+    if folder_paths is not None:
+        full = folder_paths.get_full_path("checkpoints", sel)
+        if full and Path(full).is_file():
+            return Path(full)
+    raise FileNotFoundError(f"SuperSAM unified checkpoint not found in models/checkpoints/: {checkpoint_name}")
+
+
+def _find_molmo3_config_source(meta: dict) -> str:
+    """Locate local Molmo-3 config/tokenizer directory (avoiding full weight download), falling back to allenai/Molmo3-4B."""
+    donor_hint = str(meta.get("donor_model", "")).strip()
+    if donor_hint and Path(donor_hint).is_dir() and (Path(donor_hint) / "config.json").is_file():
+        return donor_hint
+    for root in _molmo_model_roots():
+        for name in ("Molmo3-4B", "allenai/Molmo3-4B"):
+            cand = root / name
+            if cand.is_dir() and (cand / "config.json").is_file():
+                return str(cand)
+    return "allenai/Molmo3-4B"
+
+
+class H3SuperSAMUnifiedLoader:
+    """Loads a SINGLE all-in-one SuperSAM checkpoint from models/checkpoints/ (Molmo-3 4B + Plato's Key + InstanceBridge + SAM 3.1)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "checkpoint": (_list_unified_checkpoints(),),
+                "device": (["cuda", "cpu"], {"default": "cuda"}),
+            },
+        }
+
+    RETURN_TYPES = ("SUPER_SAM_PIPE",)
+    RETURN_NAMES = ("super_sam_pipe",)
+    FUNCTION = "load"
+    CATEGORY = "SuperSAM"
+
+    def load(self, checkpoint: str, device: str):
+        from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
+
+        _ensure_sam3_importable()
+        from sam3_lib.model.sam3_image_processor import Sam3Processor
+        from sam3_lib.model_builder import build_sam3_image_model
+
+        dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+        uni_path = _resolve_checkpoint_path(checkpoint)
+
+        with safe_open(str(uni_path), framework="pt", device="cpu") as f:
+            meta = f.metadata() or {}
+            all_keys = list(f.keys())
+
+            # 1) Extract embedded SAM 3.1 weights (sam3.* or detector.*)
+            sam3_sd = {}
+            for k in all_keys:
+                if k.startswith("sam3.detector."):
+                    sam3_sd[k[len("sam3.detector."):]] = f.get_tensor(k)
+                elif k.startswith("sam3."):
+                    sam3_sd[k[len("sam3."):]] = f.get_tensor(k)
+                elif k.startswith("detector."):
+                    sam3_sd[k[len("detector."):]] = f.get_tensor(k)
+            if not sam3_sd:
+                raise RuntimeError(
+                    f"Checkpoint '{checkpoint}' does not contain embedded SAM 3.1 weights (sam3.*). "
+                    "Use an all-in-one SuperSAM checkpoint (Molmo-3 + Plato's Key + SAM 3.1) or use 'Super SAM Loader' for separate files."
+                )
+
+            sam3 = build_sam3_image_model(checkpoint_path=None, load_from_HF=False, device="cpu")
+            sam3.load_state_dict(sam3_sd, strict=False)
+            sam3 = sam3.to(dev).eval()
+            for p in sam3.parameters():
+                p.requires_grad_(False)
+            sam3_proc = Sam3Processor(sam3, device=str(dev), confidence_threshold=0.30)
+
+            with torch.no_grad():
+                vis_txt = sam3.backbone.forward_text(["visual"], device=str(dev))
+                vis_txt = {k: v.detach().clone() for k, v in vis_txt.items()}
+                bos = sam3.backbone.forward_text(["person"], device=str(dev))["language_features"][0:1, 0, :].float().detach()
+                ndtype = vis_txt["language_features"].dtype
+
+            # 2) Extract Plato's Key + optional LoRA + InstanceBridge
+            def _get_pk(name: str) -> torch.Tensor:
+                if f"platos_key.{name}" in all_keys:
+                    return f.get_tensor(f"platos_key.{name}")
+                return f.get_tensor(name)
+
+            R = _get_pk("R").float()
+            scale = _get_pk("scale").float()
+            donor_mean = _get_pk("donor_mean").float().to(dev)
+            target_mean = _get_pk("target_mean").float().to(dev)
+            lora_tensors = {k: f.get_tensor(k) for k in all_keys if k.startswith("te_lora.")}
+            bridge_sd = {k[len("instance_bridge."):]: f.get_tensor(k) for k in all_keys if k.startswith("instance_bridge.")}
+
+            # 3) Identify Molmo-3 weights (supports both molmo.* prefix and root model.* prefix, BF16 or INT8 ConvRot)
+            def _strip_molmo(k: str) -> str:
+                return k[len("molmo."):] if k.startswith("molmo.") else k
+
+            quant_layers: dict[str, dict] = {}
+            for k in all_keys:
+                if k.endswith(".comfy_quant") and not k.startswith(("sam3.", "detector.")):
+                    layer_name = _strip_molmo(k[: -len(".comfy_quant")])
+                    raw_bytes = bytes(f.get_tensor(k).tolist())
+                    try:
+                        qcfg = json.loads(raw_bytes.decode("utf-8"))
+                    except Exception:
+                        qcfg = {"format": "int8_convrot", "convrot": True, "convrot_groupsize": 256}
+                    quant_layers[layer_name] = qcfg
+
+            cfg_src = _find_molmo3_config_source(meta)
+            molmo_proc = AutoProcessor.from_pretrained(cfg_src, trust_remote_code=True)
+            cfg = AutoConfig.from_pretrained(cfg_src, trust_remote_code=True)
+            target_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+
+            with torch.device("meta"):
+                molmo_model = AutoModelForImageTextToText.from_config(cfg, trust_remote_code=True)
+
+            if quant_layers:
+                stripped_keys = {_strip_molmo(k) for k in all_keys}
+                for lname, qcfg in quant_layers.items():
+                    parts = lname.split(".")
+                    parent = molmo_model
+                    ok = True
+                    for p in parts[:-1]:
+                        if hasattr(parent, p):
+                            parent = getattr(parent, p)
+                        else:
+                            ok = False
+                            break
+                    if not ok or not hasattr(parent, parts[-1]):
+                        continue
+                    old_mod = getattr(parent, parts[-1])
+                    if not isinstance(old_mod, nn.Linear):
+                        continue
+                    rot_size = int(qcfg.get("convrot_groupsize", 256))
+                    use_convrot = bool(qcfg.get("convrot", "convrot" in str(qcfg.get("format", ""))))
+                    qmod = _ConvRotInt8Linear(
+                        old_mod.in_features,
+                        old_mod.out_features,
+                        rot_size=rot_size,
+                        has_bias=(f"{lname}.bias" in stripped_keys),
+                        use_convrot=use_convrot,
+                    )
+                    setattr(parent, parts[-1], qmod)
+
+            skip_prefixes = ("sam3.", "detector.", "platos_key.", "instance_bridge.", "te_lora.")
+            model_sd = {}
+            for k in all_keys:
+                if k.startswith(skip_prefixes) or k in ("R", "scale", "donor_mean", "target_mean") or k.endswith(".comfy_quant"):
+                    continue
+                t = f.get_tensor(k)
+                if t.is_floating_point() and not k.endswith(".weight_scale"):
+                    t = t.to(dtype=target_dtype)
+                model_sd[_strip_molmo(k)] = t
+
+            molmo_model.load_state_dict(model_sd, strict=False, assign=True)
+            molmo_model = molmo_model.to(dev).eval()
+            for p in molmo_model.parameters():
+                p.requires_grad_(False)
+
+        layers = [int(x) for x in json.loads(meta.get("donor_layers", "[28]"))]
+        target_layer = max(layers)
+        proj = (R * scale).to(dev)
+
+        if hasattr(molmo_model, "model") and hasattr(molmo_model.model, "transformer") and hasattr(molmo_model.model.transformer, "blocks"):
+            blocks, attr_name = molmo_model.model.transformer.blocks, "blocks"
+        elif hasattr(molmo_model, "model") and hasattr(molmo_model.model, "layers"):
+            blocks, attr_name = molmo_model.model.layers, "layers"
+        else:
+            raise RuntimeError("Could not locate transformer blocks on Molmo-3 model.")
+
+        if lora_tensors:
+            rank = int(meta.get("lora_rank", 32))
+            alpha = float(meta.get("lora_alpha", rank))
+            _inject_saved_lora(blocks, attr_name, lora_tensors, rank, alpha, dev)
+
+        bridge = None
+        if bridge_sd:
+            bridge = Molmo3InstanceBridge(donor_dim=2560, sam_dim=256, mid_dim=256).to(dev)
+            bridge.load_state_dict(bridge_sd, strict=True)
+            bridge.eval()
+
+        pipe = {
+            "sam3": sam3,
+            "sam3_proc": sam3_proc,
+            "vis_txt": vis_txt,
+            "bos": bos,
+            "ndtype": ndtype,
+            "molmo_model": molmo_model,
+            "molmo_proc": molmo_proc,
+            "blocks": blocks,
+            "target_layer": target_layer,
+            "proj": proj,
+            "donor_mean": donor_mean,
+            "target_mean": target_mean,
+            "bridge": bridge,
+            "device": dev,
+        }
+        return (pipe,)
 
 
 class H3SuperSAMLoader:
@@ -204,7 +602,7 @@ class H3SuperSAMLoader:
         return {
             "required": {
                 "sam3_checkpoint": (_list_checkpoints(),),
-                "molmo3_model_path": ("STRING", {"default": "allenai/Molmo3-4B"}),
+                "molmo3_model": (_list_molmo_models(),),
                 "platos_key": (_list_platos_keys(),),
                 "device": (["cuda", "cpu"], {"default": "cuda"}),
             },
@@ -218,7 +616,7 @@ class H3SuperSAMLoader:
     FUNCTION = "load"
     CATEGORY = "SuperSAM"
 
-    def load(self, sam3_checkpoint: str, molmo3_model_path: str, platos_key: str, device: str, custom_key_path: str = ""):
+    def load(self, sam3_checkpoint: str, molmo3_model: str, platos_key: str, device: str, custom_key_path: str = ""):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         _ensure_sam3_importable()
@@ -250,8 +648,8 @@ class H3SuperSAMLoader:
             bos = sam3.backbone.forward_text(["person"], device=str(dev))["language_features"][0:1, 0, :].float().detach()
             ndtype = vis_txt["language_features"].dtype
 
-        # Resolve Plato's Key path
-        key_path = Path(custom_key_path.strip()) if custom_key_path.strip() else (KEYS_DIR / platos_key)
+        # Resolve Plato's Key path (keys/, models/platos_keys/, models/clip_projections/)
+        key_path = _resolve_platos_key(platos_key, custom_key_path)
         if not key_path.exists():
             raise FileNotFoundError(f"Plato's Key not found: {key_path}")
 
@@ -268,6 +666,7 @@ class H3SuperSAMLoader:
         target_layer = max(layers)
         proj = (R * scale).to(dev)
 
+        molmo3_model_path = _resolve_molmo_model(molmo3_model)
         molmo_proc = AutoProcessor.from_pretrained(molmo3_model_path, trust_remote_code=True)
         molmo_model = AutoModelForImageTextToText.from_pretrained(
             molmo3_model_path, dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32, trust_remote_code=True
@@ -321,9 +720,11 @@ class H3SuperSAMSegment:
             "required": {
                 "super_sam_pipe": ("SUPER_SAM_PIPE",),
                 "images": ("IMAGE",),
-                "prompt": ("STRING", {"default": "pessoa", "multiline": False}),
+                "prompt": ("STRING", {"default": "pessoa", "multiline": True}),
                 "confidence_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05}),
                 "isolate_top_instance": ("BOOLEAN", {"default": True}),
+                "ref_priority": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "ref_presence_threshold": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 0.95, "step": 0.05}),
             },
             "optional": {
                 "reference_image": ("IMAGE",),
@@ -343,6 +744,8 @@ class H3SuperSAMSegment:
         prompt: str,
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
+        ref_priority: float = 0.80,
+        ref_presence_threshold: float = 0.45,
         reference_image: torch.Tensor | None = None,
     ):
         sam3 = super_sam_pipe["sam3"]
@@ -443,17 +846,38 @@ class H3SuperSAMSegment:
 
             if keep_idx.numel() > 0:
                 if heat_t is not None and isolate_top_instance:
-                    heat_up = F.interpolate(heat_t[None, None], size=masks_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
-                    cm = (masks_t[keep_idx] > 0.5).float()
-                    m_area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
-                    inter = (cm * heat_up[None]).sum(dim=(-2, -1))
-                    l28_f1 = (2.0 * inter) / (m_area + heat_up.sum().clamp(min=1.0))
-                    joint = probs[keep_idx] if float(heat_t.max().item()) < 0.25 else (probs[keep_idx] * (0.25 + 0.75 * l28_f1))
-                    best_q = int(keep_idx[joint.argmax()].item())
-                    m_low = (masks_t[best_q] > 0.5).float()
+                    heat_peak = float(heat_t.max().item())
+                    if ref_presence_threshold > 0.0 and heat_peak < ref_presence_threshold:
+                        # Reference subject/object is absent from this frame (e.g. camera cut to another person)
+                        m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+                    else:
+                        heat_up = F.interpolate(heat_t[None, None], size=masks_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                        cm = (masks_t[keep_idx] > 0.5).float()
+                        m_area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
+                        inter = (cm * heat_up[None]).sum(dim=(-2, -1))
+                        l28_f1 = (2.0 * inter) / (m_area + heat_up.sum().clamp(min=1.0))
+                        rp = float(max(0.0, min(1.0, ref_priority)))
+                        p_k = probs[keep_idx]
+                        if rp <= 0.0:
+                            joint = p_k
+                        elif rp >= 1.0:
+                            joint = l28_f1
+                        else:
+                            joint = (1.0 - rp) * p_k + rp * l28_f1
+                        best_local = int(joint.argmax().item())
+                        best_f1 = float(l28_f1[best_local].item())
+                        best_in_mask_heat = float((inter[best_local] / m_area[best_local]).item())
+                        if ref_presence_threshold > 0.0 and rp > 0.0 and (
+                            best_f1 < (ref_presence_threshold * 0.35) or best_in_mask_heat < (ref_presence_threshold * 0.40)
+                        ):
+                            m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+                        else:
+                            best_q = int(keep_idx[best_local].item())
+                            m_low = (masks_t[best_q] > 0.5).float()
+                            m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
                 else:
                     m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
-                m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
+                    m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
             else:
                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
 
@@ -482,11 +906,13 @@ class H3SuperSAMSegment:
 
 
 SUPER_SAM_NODE_CLASS_MAPPINGS = {
+    "H3SuperSAMUnifiedLoader": H3SuperSAMUnifiedLoader,
     "H3SuperSAMLoader": H3SuperSAMLoader,
     "H3SuperSAMSegment": H3SuperSAMSegment,
 }
 
 SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3SuperSAMUnifiedLoader": "Super SAM Unified Loader (Single File → SAM 3.1)",
     "H3SuperSAMLoader": "Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)",
     "H3SuperSAMSegment": "Super SAM Segment (Image/Video + Ref Image)",
 }
