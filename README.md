@@ -14,6 +14,17 @@ Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — m
 
 ---
 
+## Why Molmo-3? (Can I use Qwen3.5, Gemma, or another VLM?)
+
+Yes — **Plato's Key + [LatentFlow](https://github.com/alisson-anjos/LatentFlow)** is model-agnostic, so you *can* train a bridge from Qwen3.5-9B, Gemma 4, or other VLMs into SAM 3.1.
+
+We chose **`allenai/Molmo3-4B`** (and **`Molmo3-8B`** on the roadmap) as the flagship backbone for **Super SAM** because Molmo-3 is purpose-built by Ai2 for **spatial perception, 2D/3D grounding, cross-view correspondence, and video object tracking** (building on Molmo-2's video pointing & tracking):
+- **Spatial & Tracking Priors Already Live in Its Hidden States:** Unlike general-purpose chat/captioning VLMs, Molmo-3 is explicitly trained for **2D/3D grounding, pointing, corresponding points across views, counting, referring-expression segmentation, and video pointing & tracking**. That means its Layer 28 `14×14` visual tokens already encode *where* a referenced person or object appears in a new frame — so our bridge only needs to read those internal states in a single forward pass (zero text generation).
+- **Strong Vision + Multilingual Backbone:** Built on `SigLIP2-so400m-patch14-384` + `Qwen3-4B-Instruct`, giving crisp fine-grained visual matching and native 7-language understanding (`EN / PT / ES / FR / DE / JA / ZH`) out of the box.
+- **Fully Open (Apache 2.0) & Compact:** Fits comfortably in **~6.3 GB peak VRAM** in our All-in-One INT8 ConvRot checkpoint with DynamicRAM Stage-Swap.
+
+---
+
 ## Visual Benchmarks (100% Held-Out Unseen Scenes)
 
 | Showcase | Comparison | Key Result |
