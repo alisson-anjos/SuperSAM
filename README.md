@@ -20,13 +20,15 @@ Training **Super SAM** with **[LatentFlow](https://github.com/alisson-anjos/Late
 | **3-Person Group Video** (`group3_redshirt_v81_keyframes.png`) | Native SAM 3.1 Text-Only (`det=3`, `119ms`) vs **Super SAM PT `"pessoa"` + Ref (`det=1`, `245ms`)** | **120/120 frames (100%)**, `avg_score = 0.973`, isolates only the referenced person |
 | **Reflective Table Coffee Cup** (`prod17_cup_v81_keyframes.png`) | Native SAM 3.1 Text-Only (`det=4`, fooled by glass reflection & vase) vs **Super SAM PT `"xícara"` + Ref (`det=1`, `267ms`)** | Isolates only the real cup, cleanly returns `det=0` when cup leaves the scene |
 | **Cosmetic Bottle Pair** (`prod10_bottle_v81_keyframes.png`) | Native SAM 3.1 Text-Only (`det=2`) vs **Super SAM PT `"frasco"` + Ref (`det=1`, `277ms`)** | **96.7% detection rate**, `avg_score = 0.863`, isolates the exact bottle |
-| **4-Person Group PT Attributes** (`v6_vs_v7_group_hardneg.png`) | Native SAM 3.1 (`0.00` in PT) vs **Super SAM (`0 pts`)** | `"óculos"` `IoU 0.992`, `"jaqueta amarela"` `IoU 0.993`, `"jaqueta vermelha"` `IoU 0.989` |
+| **4-Person Group Ref-ID + Video Cross-Cut** (`v8_pure_ref_image_reid.png`) | External Flipped Reference Image (`0 pts`, `0 generate()`) | **5/5 pixel-perfect `det=1` isolation** of every person in the 4-person group + cross-cut video Re-ID (`score=0.91`) |
 
 ![3-Person Group Video Isolation](assets/group3_redshirt_v81_keyframes.png)
 
 ![Coffee Cup Reflection Rejection](assets/prod17_cup_v81_keyframes.png)
 
-![4-Person Group Portuguese Attributes](assets/v6_vs_v7_group_hardneg.png)
+![4-Person Group External Reference Isolation](assets/v8_pure_ref_image_reid.png)
+
+![Cosmetic Bottle Reference Isolation](assets/prod10_bottle_v81_keyframes.png)
 
 ---
 
