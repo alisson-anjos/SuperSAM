@@ -8,7 +8,7 @@ Training **Super SAM** with **[LatentFlow](https://github.com/alisson-anjos/Late
 
 - **100% Pure Internal-State Communication:** Single forward pass `Molmo-3 4B (L28) -> Plato's Key + Molmo3InstanceBridge -> SAM 3.1`. Zero `molmo.generate()`, zero `(x, y)` point chaining.
 - **External Reference-Image Segmentation (Re-ID) on Images & Videos:** Isolate one specific person or object in a multi-person scene, across hard camera cuts, outfit color changes, or glass reflections — a capability native SAM 3.1 does not have on its own.
-- **Native Multilingual Prompts (`EN / PT / ES / FR / DE / JA`):** Segments Portuguese, Spanish, French, German, and Japanese concepts (`"homem de jaqueta amarela"`, `"óculos"`, `"xícara"`, `"frasco"`, `"顔"`) where native SAM 3.1 scores `0.00`.
+- **Native Multilingual Prompts (`EN / PT / ES / FR / DE / JA / ZH`):** Segments Portuguese, Spanish, French, German, Japanese, and Chinese concepts (`"homem de jaqueta amarela"`, `"óculos"`, `"xícara"`, `"穿黄色夹克的男人"`, `"眼镜"`) where native SAM 3.1 scores `0.00` (98.85%–99.78% IoU vs English).
 - **Works Everywhere + Native ComfyUI Support:** Use as a standalone Python/PyTorch library (`from supersam import SuperSAMPipeline`) or clone directly into `ComfyUI/custom_nodes/SuperSAM` for plug-and-play ComfyUI nodes reading SAM 3.1 natively from `models/checkpoints/`.
 
 ---
@@ -36,9 +36,15 @@ Training **Super SAM** with **[LatentFlow](https://github.com/alisson-anjos/Late
 
 Download weights and workflows from **[Alissonerdx/SuperSAM](https://huggingface.co/Alissonerdx/SuperSAM)**:
 
-- `platos_keys/molmo3_4b_to_sam31_v81_universal.safetensors` — Lightweight Plato's Key + LoRA + `Molmo3InstanceBridge` (~85 MB)
-- `donors/molmo3_4b_bf16.safetensors` & `donors/molmo3_4b_int8_convrot.safetensors` — Single-file Molmo-3 4B donors
-- `unified/supersam_molmo3_4b_bf16.safetensors` & `unified/supersam_molmo3_4b_int8_convrot.safetensors` — All-in-one Molmo-3 + embedded Plato's Key
+### Recommended for ComfyUI — All-in-One Unified Checkpoints (`unified/`)
+Drop a single file directly into `ComfyUI/models/checkpoints/` and use **`Super SAM Unified Loader (Single File → SAM 3.1)`** (contains Molmo-3 4B + baked LoRA + Plato's Key v8.1 + `Molmo3InstanceBridge` + SAM 3.1 FP16 in one checkpoint):
+- `unified/supersam_molmo3_4b_int8_convrot.safetensors` (~6.9 GB, **Recommended** — fast INT8 ConvRot)
+- `unified/supersam_molmo3_4b_bf16.safetensors` (~11.5 GB, full BF16)
+
+### Modular Components (Optional)
+- `platos_keys/molmo3_4b_to_sam31_v81_universal.safetensors` — Lightweight Plato's Key + LoRA + `Molmo3InstanceBridge` (~71 MB)
+- `donors/molmo3_4b_bf16.safetensors` & `donors/molmo3_4b_int8_convrot.safetensors` — Standalone Molmo-3 4B donors
+- `sam/sam3.1_multiplex_fp16.safetensors` + `sam/LICENSE` — SAM 3.1 Multiplex FP16 weights (Meta SAM License)
 - `LatentFlowWorkflows/` — Ready-to-run **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** training templates
 
 Base models:
@@ -72,15 +78,19 @@ res = pipe.segment(
 )
 ```
 
-### 2. ComfyUI Custom Nodes
+### 2. ComfyUI Custom Nodes (Recommended: Unified Single-File Checkpoint)
 Clone directly into `ComfyUI/custom_nodes/SuperSAM`:
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/alisson-anjos/SuperSAM.git
 ```
+1. Download `unified/supersam_molmo3_4b_int8_convrot.safetensors` from **[Alissonerdx/SuperSAM](https://huggingface.co/Alissonerdx/SuperSAM/tree/main/unified)** into `ComfyUI/models/checkpoints/`.
+2. Load the default video workflow `workflows/supersam_video_unified_workflow.json`.
+
 Nodes available under **`SuperSAM`**:
-- **`Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)`** — selects `sam3_checkpoint` natively from `ComfyUI/models/checkpoints/`.
-- **`Super SAM Segment (Image/Video + Ref Image)`** — accepts single images or video batches, any-language `prompt`, and optional `reference_image`, outputting `mask`, `overlay_image`, and `l28_attention`.
+- **`Super SAM Unified Loader (Single File → SAM 3.1)`** *(Recommended)* — loads the all-in-one SuperSAM checkpoint directly from `ComfyUI/models/checkpoints/` in one dropdown (no separate SAM 3.1 or Plato's Key required).
+- **`Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)`** — modular loader for separate `sam3_checkpoint`, `molmo3_model`, and `platos_key`.
+- **`Super SAM Segment (Image/Video + Ref Image)`** — accepts single images or video batches, detailed multiline `prompt` (any language, no 32-token CLIP limit), optional `reference_image`, `ref_priority`, and `ref_presence_threshold`, outputting `mask`, `overlay_image`, and `l28_attention`.
 
 ---
 
