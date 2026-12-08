@@ -1003,6 +1003,7 @@ class H3SuperSAMSegment:
                 masks_t = out["pred_masks"][0].sigmoid()
                 keep_idx = (probs >= confidence_threshold).nonzero(as_tuple=False).squeeze(-1)
 
+                m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                 if keep_idx.numel() > 0:
                     if heat_t is not None and isolate_top_instance:
                         heat_peak = float(heat_t.max().item())
@@ -1036,8 +1037,49 @@ class H3SuperSAMSegment:
                     else:
                         m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
                         m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
-                else:
-                    m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+
+                # Ref-Only / Small-Object L28 Visual Grounding Fallback:
+                # If Molmo-3 L28 attention strongly found the referenced object (heat_peak >= ref_presence_threshold)
+                # but text-concept grounding produced no matching mask (e.g. prompt="" on a watch/logo/small item),
+                # drive SAM 3.1's visual geometry_encoder directly from the L28 14x14 attention peak!
+                if m_full.max() < 0.5 and heat_t is not None and ref_priority > 0.0:
+                    heat_peak = float(heat_t.max().item())
+                    vis_thr = max(0.35, float(ref_presence_threshold))
+                    if heat_peak >= vis_thr:
+                        active = (heat_t >= max(vis_thr * 0.75, heat_peak * 0.55)).nonzero(as_tuple=False)
+                        if active.numel() > 0:
+                            gy0 = float(active[:, 0].min().item()) / 14.0
+                            gy1 = float(active[:, 0].max().item() + 1) / 14.0
+                            gx0 = float(active[:, 1].min().item()) / 14.0
+                            gx1 = float(active[:, 1].max().item() + 1) / 14.0
+                            cx, cy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+                            bw, bh = max(0.06, gx1 - gx0), max(0.06, gy1 - gy0)
+                            geo_p = sam3._get_dummy_prompt()
+                            geo_p.append_boxes(
+                                torch.tensor([[[cx, cy, bw, bh]]], dtype=torch.float32, device=dev),
+                                torch.ones((1, 1), dtype=torch.long, device=dev),
+                            )
+                            bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                            bb_vis.update(vis_txt_dev)
+                            out_v = sam3.forward_grounding(
+                                backbone_out=bb_vis,
+                                find_input=sam3_proc.find_stage,
+                                geometric_prompt=geo_p,
+                                find_target=None,
+                            )
+                            pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
+                            probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
+                            masks_v = out_v["pred_masks"][0].sigmoid()
+                            keep_v = (probs_v >= max(0.15, confidence_threshold * 0.5)).nonzero(as_tuple=False).squeeze(-1)
+                            if keep_v.numel() > 0:
+                                heat_up_v = F.interpolate(heat_t[None, None], size=masks_v.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                                cm_v = (masks_v[keep_v] > 0.5).float()
+                                m_area_v = cm_v.sum(dim=(-2, -1)).clamp(min=1.0)
+                                inter_v = (cm_v * heat_up_v[None]).sum(dim=(-2, -1))
+                                f1_v = (2.0 * inter_v) / (m_area_v + heat_up_v.sum().clamp(min=1.0))
+                                best_v = int(keep_v[(0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax()].item())
+                                m_low_v = (masks_v[best_v] > 0.5).float()
+                                m_full = F.interpolate(m_low_v[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
 
                 # Build emerald overlay + amber attention visualization
                 base_f = frame_np.astype(np.float32) / 255.0
