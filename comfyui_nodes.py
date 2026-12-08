@@ -415,6 +415,50 @@ def _find_molmo3_config_source(meta: dict) -> str:
     return "allenai/Molmo3-4B"
 
 
+def _sam3_forward_with_geo_feats(sam3_model, backbone_out: dict, find_input, pred_geo_feats: torch.Tensor):
+    """100% pure latent-state grounding: inject Molmo3InstanceBridge's 256d pred_geo_feats directly into SAM 3.1 DETR (zero boxes, zero coordinates)."""
+    txt_ids = find_input.text_ids
+    txt_feats = backbone_out["language_features"][:, txt_ids]
+    txt_masks = backbone_out["language_mask"][txt_ids]
+
+    geo_feats = pred_geo_feats.to(dtype=txt_feats.dtype)
+    geo_masks = torch.zeros((txt_masks.shape[0], geo_feats.shape[0]), dtype=torch.bool, device=txt_masks.device)
+
+    prompt = torch.cat([txt_feats, geo_feats], dim=0)
+    prompt_mask = torch.cat([txt_masks, geo_masks], dim=1)
+
+    backbone_out_enc, encoder_out, _ = sam3_model._run_encoder(
+        backbone_out, find_input, prompt, prompt_mask
+    )
+    out = {
+        "encoder_hidden_states": encoder_out["encoder_hidden_states"],
+        "prev_encoder_out": {
+            "encoder_out": encoder_out,
+            "backbone_out": backbone_out_enc,
+        },
+    }
+    out, hs = sam3_model._run_decoder(
+        memory=out["encoder_hidden_states"],
+        pos_embed=encoder_out["pos_embed"],
+        src_mask=encoder_out["padding_mask"],
+        out=out,
+        prompt=prompt,
+        prompt_mask=prompt_mask,
+        encoder_out=encoder_out,
+    )
+    sam3_model._run_segmentation_heads(
+        out=out,
+        backbone_out=backbone_out_enc,
+        img_ids=find_input.img_ids,
+        vis_feat_sizes=encoder_out["vis_feat_sizes"],
+        encoder_hidden_states=out["encoder_hidden_states"],
+        prompt=prompt,
+        prompt_mask=prompt_mask,
+        hs=hs,
+    )
+    return out
+
+
 def _release_vram() -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -966,7 +1010,7 @@ class H3SuperSAMSegment:
                     bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                     bb_v.update(vis_txt_dev)
                     _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
-                    _, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
+                    pred_geo_feats, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
                     heat_t = attn_logits_14[0, 0].sigmoid()
                     heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
                 else:
@@ -983,6 +1027,7 @@ class H3SuperSAMSegment:
                         eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
                         h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
                         h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+                    pred_geo_feats = None
                     heat_t = None
 
                 y_lang = (h_prompt - d_mean_dev) @ proj_dev + t_mean_dev
@@ -1039,48 +1084,30 @@ class H3SuperSAMSegment:
                         m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
                         m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
 
-                # Ref-Only / Small-Object L28 Visual Grounding Fallback:
+                # 100% Pure Latent-State Fallback (zero boxes, zero coordinates):
                 # If Molmo-3 L28 attention strongly found the referenced object (heat_peak >= ref_presence_threshold)
-                # but text-concept grounding produced no matching mask (e.g. prompt="" on a watch/logo/small item),
-                # drive SAM 3.1's visual geometry_encoder directly from the L28 14x14 attention peak!
-                if m_full.max() < 0.5 and heat_t is not None and ref_priority > 0.0:
+                # but text-concept grounding produced no matching mask (e.g. prompt="" on a watch/small item),
+                # inject Molmo3InstanceBridge's predicted 256d pred_geo_feats directly into SAM 3.1 DETR!
+                if m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
                     heat_peak = float(heat_t.max().item())
                     vis_thr = max(0.35, float(ref_presence_threshold))
                     if heat_peak >= vis_thr:
-                        active = (heat_t >= max(vis_thr * 0.75, heat_peak * 0.55)).nonzero(as_tuple=False)
-                        if active.numel() > 0:
-                            gy0 = float(active[:, 0].min().item()) / 14.0
-                            gy1 = float(active[:, 0].max().item() + 1) / 14.0
-                            gx0 = float(active[:, 1].min().item()) / 14.0
-                            gx1 = float(active[:, 1].max().item() + 1) / 14.0
-                            cx, cy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
-                            bw, bh = max(0.06, gx1 - gx0), max(0.06, gy1 - gy0)
-                            geo_p = sam3._get_dummy_prompt()
-                            geo_p.append_boxes(
-                                torch.tensor([[[cx, cy, bw, bh]]], dtype=torch.float32, device=dev),
-                                torch.ones((1, 1), dtype=torch.long, device=dev),
-                            )
-                            bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
-                            bb_vis.update(vis_txt_dev)
-                            out_v = sam3.forward_grounding(
-                                backbone_out=bb_vis,
-                                find_input=sam3_proc.find_stage,
-                                geometric_prompt=geo_p,
-                                find_target=None,
-                            )
-                            pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
-                            probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
-                            masks_v = out_v["pred_masks"][0].sigmoid()
-                            keep_v = (probs_v >= max(0.15, confidence_threshold * 0.5)).nonzero(as_tuple=False).squeeze(-1)
-                            if keep_v.numel() > 0:
-                                heat_up_v = F.interpolate(heat_t[None, None], size=masks_v.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
-                                cm_v = (masks_v[keep_v] > 0.5).float()
-                                m_area_v = cm_v.sum(dim=(-2, -1)).clamp(min=1.0)
-                                inter_v = (cm_v * heat_up_v[None]).sum(dim=(-2, -1))
-                                f1_v = (2.0 * inter_v) / (m_area_v + heat_up_v.sum().clamp(min=1.0))
-                                best_v = int(keep_v[(0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax()].item())
-                                m_low_v = (masks_v[best_v] > 0.5).float()
-                                m_full = F.interpolate(m_low_v[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
+                        bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                        bb_vis.update(vis_txt_dev)
+                        out_v = _sam3_forward_with_geo_feats(sam3, bb_vis, sam3_proc.find_stage, pred_geo_feats)
+                        pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
+                        probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
+                        masks_v = out_v["pred_masks"][0].sigmoid()
+                        keep_v = (probs_v >= max(0.15, confidence_threshold * 0.5)).nonzero(as_tuple=False).squeeze(-1)
+                        if keep_v.numel() > 0:
+                            heat_up_v = F.interpolate(heat_t[None, None], size=masks_v.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                            cm_v = (masks_v[keep_v] > 0.5).float()
+                            m_area_v = cm_v.sum(dim=(-2, -1)).clamp(min=1.0)
+                            inter_v = (cm_v * heat_up_v[None]).sum(dim=(-2, -1))
+                            f1_v = (2.0 * inter_v) / (m_area_v + heat_up_v.sum().clamp(min=1.0))
+                            best_v = int(keep_v[(0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax()].item())
+                            m_low_v = (masks_v[best_v] > 0.5).float()
+                            m_full = F.interpolate(m_low_v[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
 
                 # Build emerald overlay + amber attention visualization
                 base_f = frame_np.astype(np.float32) / 255.0
