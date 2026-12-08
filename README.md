@@ -9,7 +9,8 @@ Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — m
 - **100% Pure Internal-State Communication:** Single forward pass `Molmo-3 4B (L28) -> Plato's Key + Molmo3InstanceBridge -> SAM 3.1`. Zero `molmo.generate()`, zero `(x, y)` point chaining.
 - **External Reference-Image Segmentation (Re-ID) on Images & Videos:** Isolate one specific person or object in a multi-person scene, across hard camera cuts, outfit color changes, or glass reflections — a capability native SAM 3.1 does not have on its own.
 - **Native Multilingual Prompts (`EN / PT / ES / FR / DE / JA / ZH`):** Segments Portuguese, Spanish, French, German, Japanese, and Chinese concepts (`"homem de jaqueta amarela"`, `"óculos"`, `"xícara"`, `"穿黄色夹克的男人"`, `"眼镜"`) where native SAM 3.1 scores `0.00` (98.85%–99.78% IoU vs English).
-- **Works Everywhere + Native ComfyUI Support:** Use as a standalone Python/PyTorch library (`from supersam import SuperSAMPipeline`) or clone directly into `ComfyUI/custom_nodes/SuperSAM` for plug-and-play ComfyUI nodes reading SAM 3.1 natively from `models/checkpoints/`.
+- **DynamicRAM & Automatic Stage-Swap (8 GB+ GPUs):** `H3SuperSAMUnifiedLoader` supports `dynamic_ram` (default), `keep_in_vram`, `cpu_stream`, and `cpu`. In `cpu_stream` / Stage-Swap mode, peak VRAM is only **6.29 GB** (`0.11 GB` idle after load, `0.22 GB` after segmentation — freeing 100% VRAM for Wan / LTX / Flux / MiniMax-H3 in the same ComfyUI workflow).
+- **Works Everywhere + Native ComfyUI Support:** Use as a standalone Python/PyTorch library (`from supersam import SuperSAMPipeline`) or clone directly into `ComfyUI/custom_nodes/SuperSAM` for plug-and-play ComfyUI nodes reading all-in-one unified checkpoints directly from `models/checkpoints/`.
 
 ---
 
@@ -24,11 +25,25 @@ Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — m
 
 ![3-Person Group Video Isolation](assets/group3_redshirt_v81_keyframes.png)
 
-![Coffee Cup Reflection Rejection](assets/prod17_cup_v81_keyframes.png)
+![Cross-Cut Person Video Re-ID](assets/shots22_person_v81_keyframes.png)
 
 ![4-Person Group External Reference Isolation](assets/v8_pure_ref_image_reid.png)
 
+![15-Bottle Shelf Single-Instance Isolation](assets/shelf14_bottles_v81_keyframes.png)
+
+![Honey Jar Held-Out Object Tracking](assets/prod15_honey_v81_keyframes.png)
+
+![Coffee Cup Reflection Rejection](assets/prod17_cup_v81_keyframes.png)
+
 ![Cosmetic Bottle Reference Isolation](assets/prod10_bottle_v81_keyframes.png)
+
+![Acoustic Guitar Reference Tracking](assets/test_acoustic_guitar_v81_keyframes.png)
+
+### Native 7-Language Zero-Shot (`PT / ES / FR / DE / JA / ZH`)
+
+![Multilingual PT/ES/FR/DE/JA Zero-Shot](assets/pure_v6_multimodal_multilingual.png)
+
+![Chinese Zero-Shot 6/6 (98.85%-99.78% IoU vs EN)](assets/supersam_chinese_showcase.png)
 
 ---
 
@@ -88,7 +103,7 @@ git clone https://github.com/alisson-anjos/SuperSAM.git
 2. Load the default video workflow `workflows/supersam_video_unified_workflow.json`.
 
 Nodes available under **`SuperSAM`**:
-- **`Super SAM Unified Loader (Single File → SAM 3.1)`** *(Recommended)* — loads the all-in-one SuperSAM checkpoint directly from `ComfyUI/models/checkpoints/` in one dropdown (no separate SAM 3.1 or Plato's Key required).
+- **`Super SAM Unified Loader (Single File → SAM 3.1)`** *(Recommended)* — loads the all-in-one SuperSAM checkpoint directly from `ComfyUI/models/checkpoints/` in one dropdown with **`memory_mode`** (`dynamic_ram` default, `keep_in_vram`, `cpu_stream` ~6.29 GB VRAM peak, or `cpu`).
 - **`Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)`** — modular loader for separate `sam3_checkpoint`, `molmo3_model`, and `platos_key`.
 - **`Super SAM Segment (Image/Video + Ref Image)`** — accepts single images or video batches, detailed multiline `prompt` (any language, no 32-token CLIP limit), optional `reference_image`, `ref_priority`, and `ref_presence_threshold`, outputting `mask`, `overlay_image`, and `l28_attention`.
 
