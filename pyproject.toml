@@ -1,0 +1,24 @@
+[project]
+name = "supersam"
+description = "Super SAM: 100% internal-state Plato's Key bridge projecting Molmo-3 4B (L28) directly into SAM 3.1 for multilingual prompts, visual attribute reasoning, and external reference-image segmentation (images & videos)."
+version = "0.1.0"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "safetensors>=0.4.5",
+    "huggingface_hub>=0.28.0",
+    "transformers>=4.49.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+]
+
+[project.urls]
+Repository = "https://github.com/alisson-anjos/SuperSAM"
+"Bug Tracker" = "https://github.com/alisson-anjos/SuperSAM/issues"
+
+[tool.comfy]
+PublisherId = "alisson-anjos"
+DisplayName = "SuperSAM"
+Icon = ""
+includes = []

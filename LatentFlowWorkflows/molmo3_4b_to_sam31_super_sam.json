@@ -1,0 +1,163 @@
+{
+  "id": "molmo3_4b_to_sam31_platos_key",
+  "name": "Molmo-3 4B (L28) + v5 MLP+EOS Dual-InfoNCE (21k · 8L r32) → SAM 3.1 256d",
+  "description": "Pure internal-state v5 Plato's Key: 8 blocks (20..27) Attention+MLP LoRA (r32), 4x EOS weight + EOS norm calibration + dual pooled/EOS InfoNCE across 21k 6-language concepts.",
+  "modality": "text",
+  "nodes": [
+    {
+      "id": "ds_pk",
+      "type": "dataset_loader",
+      "position": {
+        "x": 40,
+        "y": 210
+      },
+      "params": {
+        "source_type": "local_folder",
+        "source_uri": "./workspace/datasets/molmo3_sam31_universal_v4.txt",
+        "modality": "text",
+        "batch_size": 1,
+        "iteration_mode": "all_once"
+      }
+    },
+    {
+      "id": "donor_enc",
+      "type": "text_encoder",
+      "position": {
+        "x": 400,
+        "y": 40
+      },
+      "params": {
+        "encoder_arch": "Molmo-3 4B (Layer 28 · 2560d · VLM)",
+        "model_repo_or_path": "/mnt/c/Models/Molmo3-4B",
+        "layer_indices": "28",
+        "quantization": "bf16",
+        "cache_embeddings": false,
+        "max_tokens": 128
+      }
+    },
+    {
+      "id": "target_enc",
+      "type": "text_encoder",
+      "position": {
+        "x": 400,
+        "y": 366
+      },
+      "params": {
+        "encoder_arch": "SAM 3.1 Multiplex (Layer 25 · 256d Resizer)",
+        "model_repo_or_path": "/home/alissonerdx/tools/ComfyUI/models/checkpoints/sam3.1_multiplex_fp16.safetensors",
+        "layer_indices": "25",
+        "quantization": "bf16",
+        "cache_embeddings": false,
+        "max_tokens": 32
+      }
+    },
+    {
+      "id": "platos_key_1",
+      "type": "platos_key",
+      "position": {
+        "x": 810,
+        "y": 200
+      },
+      "params": {
+        "solver": "ridge",
+        "alignment_mode": "sentence",
+        "ridge_lambda": 500.0,
+        "max_prompts": 21004,
+        "sequential_load": true,
+        "train_visual_adapter": false,
+        "save_dtype": "float16",
+        "export_variant": "pk_lora_token",
+        "feature_backend": "auto",
+        "text_targets_folder": "",
+        "text_base_key_path": "./workspace/platos_keys/molmo3_4b_pk_token_v41_matchmax_sam31_256d.safetensors",
+        "output_path": "./workspace/platos_keys/molmo3_4b_pk_token_v5_mlp_eos_sam31_256d.safetensors",
+        "text_adapter_steps": 2400,
+        "text_adapter_lr": 8e-06,
+        "text_adapter_blocks": 8,
+        "text_joint_projection": true,
+        "text_proj_lr": 2e-05,
+        "text_cosine_weight": 3.0,
+        "text_rl_alignment": true,
+        "text_rl_temperature": 1.0,
+        "text_contrastive_weight": 0.0,
+        "text_grad_accum": 4
+      }
+    },
+    {
+      "id": "met_pk",
+      "type": "metrics_monitor",
+      "position": {
+        "x": 1200,
+        "y": 240
+      },
+      "params": {
+        "log_backend": "local_ui"
+      }
+    },
+    {
+      "id": "pk_lora",
+      "type": "lora_adapter",
+      "position": {
+        "x": 400,
+        "y": 680
+      },
+      "params": {
+        "adapter_type": "LoRA",
+        "rank": 32,
+        "alpha": 32,
+        "dropout": 0.0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "epk1",
+      "source": "ds_pk",
+      "sourceHandle": "text",
+      "target": "donor_enc",
+      "targetHandle": "text"
+    },
+    {
+      "id": "epk2",
+      "source": "ds_pk",
+      "sourceHandle": "text",
+      "target": "target_enc",
+      "targetHandle": "text"
+    },
+    {
+      "id": "epk3",
+      "source": "ds_pk",
+      "sourceHandle": "text",
+      "target": "platos_key_1",
+      "targetHandle": "text"
+    },
+    {
+      "id": "epk4",
+      "source": "donor_enc",
+      "sourceHandle": "conditioning",
+      "target": "platos_key_1",
+      "targetHandle": "donor_encoder"
+    },
+    {
+      "id": "epk5",
+      "source": "target_enc",
+      "sourceHandle": "conditioning",
+      "target": "platos_key_1",
+      "targetHandle": "target_encoder"
+    },
+    {
+      "id": "epk7",
+      "source": "platos_key_1",
+      "sourceHandle": "metrics",
+      "target": "met_pk",
+      "targetHandle": "metrics"
+    },
+    {
+      "id": "epk6",
+      "source": "pk_lora",
+      "sourceHandle": "lora",
+      "target": "platos_key_1",
+      "targetHandle": "lora"
+    }
+  ]
+}

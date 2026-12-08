@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.safetensors
+.pytest_cache/
+dist/
+*.egg-info/

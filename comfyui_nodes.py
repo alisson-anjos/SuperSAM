@@ -1,0 +1,480 @@
+"""Super SAM nodes for ComfyUI-H3-Text-Encoders.
+
+100% pure internal-state communication:
+  Molmo-3 4B (Layer 28) + Plato's Key + Molmo3InstanceBridge -> SAM 3.1 Multiplex
+  - Zero molmo.generate(), zero (x, y) point chaining
+  - Native multilingual prompts (EN / PT / ES / FR / DE / JA)
+  - Optional external Reference Image (Re-ID) for images & videos across hard camera cuts
+  - Loads SAM 3.1 checkpoints natively from ComfyUI's models/checkpoints/
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+from safetensors import safe_open
+from safetensors.torch import load_file
+
+try:
+    import folder_paths
+except ImportError:
+    folder_paths = None
+
+LOW_RES_TOKEN_ID = 151942
+KEYS_DIR = Path(__file__).resolve().parent / "keys"
+
+LORA_PATTERN = (
+    r"(att_proj|attn_out|ff_proj|ff_out"
+    r"|self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+    r"|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)"
+    r"|mlp\.(gate_proj|up_proj|down_proj)"
+    r"|mlp\.shared_expert\.(gate_proj|up_proj|down_proj))$"
+)
+
+
+class _LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, rank: int, alpha: float):
+        super().__init__()
+        self.base = base
+        self.scale = float(alpha) / float(max(1, rank))
+        self.lora_down = nn.Parameter(torch.zeros((rank, base.in_features), dtype=torch.float32), requires_grad=False)
+        self.lora_up = nn.Parameter(torch.zeros((base.out_features, rank), dtype=torch.float32), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        delta = F.linear(F.linear(x.float(), self.lora_down), self.lora_up) * self.scale
+        return out + delta.to(dtype=out.dtype)
+
+
+class Molmo3InstanceBridge(nn.Module):
+    """Pure internal-state spatial instance bridge: Molmo-3 L28 (14x14 ref/tgt grids) -> attention + SAM3 geo_feats."""
+
+    def __init__(self, donor_dim: int = 2560, sam_dim: int = 256, mid_dim: int = 256):
+        super().__init__()
+        self.tgt_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.ref_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.prompt_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.spatial_net = nn.Sequential(
+            nn.Conv2d(mid_dim * 2 + 1, mid_dim, kernel_size=3, padding=1),
+            nn.GroupNorm(8, mid_dim),
+            nn.GELU(),
+            nn.Conv2d(mid_dim, mid_dim // 2, kernel_size=3, padding=1),
+            nn.GroupNorm(8, mid_dim // 2),
+            nn.GELU(),
+            nn.Conv2d(mid_dim // 2, 1, kernel_size=1),
+        )
+        self.box_token_head = nn.Sequential(
+            nn.Linear(sam_dim * 2 + mid_dim * 2, sam_dim * 2),
+            nn.LayerNorm(sam_dim * 2),
+            nn.GELU(),
+            nn.Linear(sam_dim * 2, sam_dim),
+        )
+        self.cls_token_head = nn.Sequential(
+            nn.Linear(sam_dim * 2 + mid_dim * 2, sam_dim * 2),
+            nn.LayerNorm(sam_dim * 2),
+            nn.GELU(),
+            nn.Linear(sam_dim * 2, sam_dim),
+        )
+
+    def forward(self, h_ref_grid, h_tgt_grid, h_prompt, sam_img_feat, sam_pos_emb, sam_hw):
+        H, W = sam_hw
+        t_feat = self.tgt_proj(h_tgt_grid)
+        r_feat = self.ref_proj(h_ref_grid)
+        p_feat = self.prompt_proj(h_prompt).mean(0)
+        sim_map = (F.normalize(t_feat, dim=-1) @ F.normalize(r_feat, dim=-1).T).max(dim=-1).values
+        r_global = r_feat.mean(dim=0) + p_feat
+        t_2d = t_feat.transpose(0, 1).view(1, -1, 14, 14)
+        r_2d = r_global.view(1, -1, 1, 1).expand(1, -1, 14, 14)
+        sim_2d = sim_map.view(1, 1, 14, 14)
+        attn_logits_14 = self.spatial_net(torch.cat([t_2d, r_2d, sim_2d], dim=1))
+        attn_w_14 = F.softmax(attn_logits_14.flatten(2), dim=-1)
+        attn_hw = F.interpolate(attn_logits_14, size=(H, W), mode="bilinear", align_corners=False)
+        attn_w_hw = F.softmax(attn_hw.flatten(2), dim=-1).squeeze(0)
+        pooled_sam_f = (attn_w_hw @ sam_img_feat[:, 0, :].float()).squeeze(0)
+        pooled_sam_p = (attn_w_hw @ sam_pos_emb[:, 0, :].float()).squeeze(0)
+        pooled_molmo = (attn_w_14.squeeze(0) @ t_feat).squeeze(0)
+        fused = torch.cat([pooled_sam_f, pooled_sam_p, pooled_molmo, r_global], dim=-1)
+        pred_geo = torch.stack([self.box_token_head(fused), self.cls_token_head(fused)], dim=0).unsqueeze(1)
+        return pred_geo, attn_logits_14
+
+
+def _ensure_sam3_importable():
+    """Locate sam3_lib from sibling comfyui-sam3 custom node if not already on sys.path."""
+    custom_nodes_dir = Path(__file__).resolve().parent.parent
+    for cand in (
+        custom_nodes_dir / "comfyui-sam3" / "nodes",
+        custom_nodes_dir / "comfyui-sam3",
+    ):
+        if cand.is_dir() and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+    if "iopath" not in sys.modules:
+        _pm = types.SimpleNamespace(
+            open=open, exists=os.path.exists, isdir=os.path.isdir, isfile=os.path.isfile,
+            mkdirs=lambda p: os.makedirs(p, exist_ok=True), ls=os.listdir,
+        )
+        _io, _common, _file_io = types.ModuleType("iopath"), types.ModuleType("iopath.common"), types.ModuleType("iopath.common.file_io")
+        _file_io.g_pathmgr = _pm
+        _file_io.PathManager = lambda: _pm
+        _io.common, _common.file_io = _common, _file_io
+        sys.modules["iopath"], sys.modules["iopath.common"], sys.modules["iopath.common.file_io"] = _io, _common, _file_io
+    if "pycocotools" not in sys.modules:
+        _pycoco, _pycoco_mask = types.ModuleType("pycocotools"), types.ModuleType("pycocotools.mask")
+        _pycoco.mask = _pycoco_mask
+        sys.modules["pycocotools"], sys.modules["pycocotools.mask"] = _pycoco, _pycoco_mask
+
+
+def _inject_saved_lora(blocks, attr_name: str, lora_tensors: dict[str, torch.Tensor], rank: int, alpha: float, device: torch.device):
+    block_ids = sorted({int(k.split(".")[2]) for k in lora_tensors if k.startswith(f"te_lora.{attr_name}.")})
+    loaded = 0
+    for b_idx in block_ids:
+        block = blocks[b_idx]
+        for mname, mod in list(block.named_modules()):
+            if isinstance(mod, nn.Linear) and re.search(LORA_PATTERN, mname):
+                prefix = f"te_lora.{attr_name}.{b_idx}.{mname}"
+                if f"{prefix}.lora_A" in lora_tensors and f"{prefix}.lora_B" in lora_tensors:
+                    wrapped = _LoRALinear(mod, rank, alpha).to(device)
+                    with torch.no_grad():
+                        wrapped.lora_down.copy_(lora_tensors[f"{prefix}.lora_A"].to(device, dtype=torch.float32))
+                        wrapped.lora_up.copy_(lora_tensors[f"{prefix}.lora_B"].to(device, dtype=torch.float32))
+                    parent = block
+                    parts = mname.split(".")
+                    for p in parts[:-1]:
+                        parent = getattr(parent, p)
+                    setattr(parent, parts[-1], wrapped)
+                    loaded += 1
+    return loaded
+
+
+def _forward_capture_layer(molmo_model, blocks, target_layer: int, **kwargs) -> torch.Tensor:
+    captured = {}
+
+    def _hook(_mod, _inp, out):
+        captured["h"] = out[0] if isinstance(out, tuple) else out
+
+    handle = blocks[target_layer - 1].register_forward_hook(_hook)
+    try:
+        molmo_model(**kwargs, use_cache=False)
+    finally:
+        handle.remove()
+    return captured["h"]
+
+
+def _list_platos_keys() -> list[str]:
+    found = []
+    if KEYS_DIR.is_dir():
+        found = sorted(str(p.relative_to(KEYS_DIR)) for p in KEYS_DIR.rglob("*.safetensors"))
+    return found or ["(use custom_key_path)"]
+
+
+def _list_checkpoints() -> list[str]:
+    if folder_paths is not None:
+        try:
+            ckpts = folder_paths.get_filename_list("checkpoints")
+            if ckpts:
+                return ckpts
+        except Exception:
+            pass
+    return ["sam3.1_multiplex_fp16.safetensors"]
+
+
+class H3SuperSAMLoader:
+    """Loads Molmo-3 4B + Plato's Key (+ optional Molmo3InstanceBridge) + native SAM 3.1 checkpoint."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "sam3_checkpoint": (_list_checkpoints(),),
+                "molmo3_model_path": ("STRING", {"default": "allenai/Molmo3-4B"}),
+                "platos_key": (_list_platos_keys(),),
+                "device": (["cuda", "cpu"], {"default": "cuda"}),
+            },
+            "optional": {
+                "custom_key_path": ("STRING", {"default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("SUPER_SAM_PIPE",)
+    RETURN_NAMES = ("super_sam_pipe",)
+    FUNCTION = "load"
+    CATEGORY = "SuperSAM"
+
+    def load(self, sam3_checkpoint: str, molmo3_model_path: str, platos_key: str, device: str, custom_key_path: str = ""):
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        _ensure_sam3_importable()
+        from sam3_lib.model.sam3_image_processor import Sam3Processor
+        from sam3_lib.model_builder import build_sam3_image_model
+
+        dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
+
+        # Resolve SAM 3.1 checkpoint natively via ComfyUI folder_paths
+        if folder_paths is not None and not os.path.isabs(sam3_checkpoint):
+            ckpt_path = folder_paths.get_full_path("checkpoints", sam3_checkpoint)
+        else:
+            ckpt_path = sam3_checkpoint
+        if not ckpt_path or not os.path.exists(ckpt_path):
+            raise FileNotFoundError(f"SAM 3.1 checkpoint not found: {sam3_checkpoint}")
+
+        sam3 = build_sam3_image_model(checkpoint_path=None, load_from_HF=False, device="cpu")
+        raw_sd = load_file(ckpt_path, device="cpu")
+        det_sd = {k[len("detector."):]: v for k, v in raw_sd.items() if k.startswith("detector.")}
+        sam3.load_state_dict(det_sd if det_sd else raw_sd, strict=False)
+        sam3 = sam3.to(dev).eval()
+        for p in sam3.parameters():
+            p.requires_grad_(False)
+        sam3_proc = Sam3Processor(sam3, device=str(dev), confidence_threshold=0.30)
+
+        with torch.no_grad():
+            vis_txt = sam3.backbone.forward_text(["visual"], device=str(dev))
+            vis_txt = {k: v.detach().clone() for k, v in vis_txt.items()}
+            bos = sam3.backbone.forward_text(["person"], device=str(dev))["language_features"][0:1, 0, :].float().detach()
+            ndtype = vis_txt["language_features"].dtype
+
+        # Resolve Plato's Key path
+        key_path = Path(custom_key_path.strip()) if custom_key_path.strip() else (KEYS_DIR / platos_key)
+        if not key_path.exists():
+            raise FileNotFoundError(f"Plato's Key not found: {key_path}")
+
+        with safe_open(str(key_path), framework="pt", device="cpu") as f:
+            meta = f.metadata() or {}
+            R = f.get_tensor("R").float()
+            scale = f.get_tensor("scale").float()
+            donor_mean = f.get_tensor("donor_mean").float().to(dev)
+            target_mean = f.get_tensor("target_mean").float().to(dev)
+            lora_tensors = {k: f.get_tensor(k) for k in f.keys() if k.startswith("te_lora.")}
+            bridge_sd = {k[len("instance_bridge."):]: f.get_tensor(k) for k in f.keys() if k.startswith("instance_bridge.")}
+
+        layers = [int(x) for x in json.loads(meta.get("donor_layers", "[28]"))]
+        target_layer = max(layers)
+        proj = (R * scale).to(dev)
+
+        molmo_proc = AutoProcessor.from_pretrained(molmo3_model_path, trust_remote_code=True)
+        molmo_model = AutoModelForImageTextToText.from_pretrained(
+            molmo3_model_path, dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32, trust_remote_code=True
+        ).to(dev).eval()
+        for p in molmo_model.parameters():
+            p.requires_grad_(False)
+
+        if hasattr(molmo_model, "model") and hasattr(molmo_model.model, "transformer") and hasattr(molmo_model.model.transformer, "blocks"):
+            blocks, attr_name = molmo_model.model.transformer.blocks, "blocks"
+        elif hasattr(molmo_model, "model") and hasattr(molmo_model.model, "layers"):
+            blocks, attr_name = molmo_model.model.layers, "layers"
+        else:
+            raise RuntimeError("Could not locate transformer blocks on Molmo-3 model.")
+
+        rank = int(meta.get("lora_rank", 32))
+        alpha = float(meta.get("lora_alpha", rank))
+        if lora_tensors:
+            _inject_saved_lora(blocks, attr_name, lora_tensors, rank, alpha, dev)
+
+        bridge = None
+        if bridge_sd:
+            bridge = Molmo3InstanceBridge(donor_dim=2560, sam_dim=256, mid_dim=256).to(dev)
+            bridge.load_state_dict(bridge_sd, strict=True)
+            bridge.eval()
+
+        pipe = {
+            "sam3": sam3,
+            "sam3_proc": sam3_proc,
+            "vis_txt": vis_txt,
+            "bos": bos,
+            "ndtype": ndtype,
+            "molmo_model": molmo_model,
+            "molmo_proc": molmo_proc,
+            "blocks": blocks,
+            "target_layer": target_layer,
+            "proj": proj,
+            "donor_mean": donor_mean,
+            "target_mean": target_mean,
+            "bridge": bridge,
+            "device": dev,
+        }
+        return (pipe,)
+
+
+class H3SuperSAMSegment:
+    """Segments images or video frames using 100% pure internal states (Molmo-3 L28 -> SAM 3.1), with optional Reference Image."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "super_sam_pipe": ("SUPER_SAM_PIPE",),
+                "images": ("IMAGE",),
+                "prompt": ("STRING", {"default": "pessoa", "multiline": False}),
+                "confidence_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.95, "step": 0.05}),
+                "isolate_top_instance": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "reference_image": ("IMAGE",),
+            },
+        }
+
+    RETURN_TYPES = ("MASK", "IMAGE", "IMAGE")
+    RETURN_NAMES = ("mask", "overlay_image", "l28_attention")
+    FUNCTION = "segment"
+    CATEGORY = "SuperSAM"
+
+    @torch.inference_mode()
+    def segment(
+        self,
+        super_sam_pipe: dict,
+        images: torch.Tensor,
+        prompt: str,
+        confidence_threshold: float = 0.30,
+        isolate_top_instance: bool = True,
+        reference_image: torch.Tensor | None = None,
+    ):
+        sam3 = super_sam_pipe["sam3"]
+        sam3_proc = super_sam_pipe["sam3_proc"]
+        vis_txt = super_sam_pipe["vis_txt"]
+        bos = super_sam_pipe["bos"]
+        ndtype = super_sam_pipe["ndtype"]
+        molmo_model = super_sam_pipe["molmo_model"]
+        molmo_proc = super_sam_pipe["molmo_proc"]
+        blocks = super_sam_pipe["blocks"]
+        target_layer = super_sam_pipe["target_layer"]
+        proj = super_sam_pipe["proj"]
+        d_mean = super_sam_pipe["donor_mean"]
+        t_mean = super_sam_pipe["target_mean"]
+        bridge = super_sam_pipe["bridge"]
+        dev = super_sam_pipe["device"]
+
+        tok = molmo_proc.tokenizer
+        prompt_str = " " + prompt.strip()
+        n_p = max(1, len(tok.encode(prompt_str, add_special_tokens=False)))
+        eos_id = getattr(tok, "eos_token_id", 151645)
+
+        ref_pil = None
+        if reference_image is not None:
+            ref_np = (reference_image[0].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+            ref_pil = Image.fromarray(ref_np).convert("RGB")
+            if max(ref_pil.size) > 384:
+                sc = 384.0 / max(ref_pil.size)
+                ref_pil = ref_pil.resize((int(ref_pil.width * sc), int(ref_pil.height * sc)), Image.LANCZOS)
+
+        out_masks, out_overlays, out_heats = [], [], []
+        B, H_orig, W_orig, _ = images.shape
+
+        for b in range(B):
+            frame_np = (images[b].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+            im_pil = Image.fromarray(frame_np).convert("RGB")
+            im_in = im_pil
+            if max(im_in.size) > 768:
+                sc = 768.0 / max(im_in.size)
+                im_in = im_in.resize((int(im_in.width * sc), int(im_in.height * sc)), Image.LANCZOS)
+
+            st = sam3_proc.set_image(im_in)
+            heat_np = np.zeros((H_orig, W_orig), dtype=np.float32)
+
+            if ref_pil is not None and bridge is not None:
+                messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                inputs = molmo_proc(images=[ref_pil, im_in], text=text, return_tensors="pt")
+                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                input_ids = inputs["input_ids"][0]
+                low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
+                eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                h_ref = h_all.index_select(0, low_pos[:196])
+                h_tgt = h_all.index_select(0, low_pos[196:392])
+                h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+
+                bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                bb_v.update(vis_txt)
+                _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
+                _, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
+                heat_t = attn_logits_14[0, 0].sigmoid()
+                heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
+            else:
+                messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                inputs = molmo_proc(images=[im_in], text=text, return_tensors="pt")
+                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                input_ids = inputs["input_ids"][0]
+                eos_pos = (input_ids == eos_id).nonzero(as_tuple=False)
+                eos_idx = int(eos_pos[-1].item()) if eos_pos.numel() > 0 else int(input_ids.shape[0] - 1)
+                h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
+                h_prompt = h_all[max(0, eos_idx - n_p) : eos_idx + 1]
+                heat_t = None
+
+            y_lang = (h_prompt - d_mean) @ proj + t_mean
+            seq = torch.cat([bos, y_lang], dim=0).unsqueeze(1).to(dtype=ndtype)
+            S = seq.shape[0]
+            bb_clean = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+            bb_clean["language_features"] = seq
+            bb_clean["language_mask"] = torch.zeros((1, S), dtype=torch.bool, device=dev)
+            bb_clean["language_embeds"] = seq
+            out = sam3.forward_grounding(
+                backbone_out=bb_clean,
+                find_input=sam3_proc.find_stage,
+                geometric_prompt=sam3._get_dummy_prompt(),
+                find_target=None,
+            )
+
+            pres = out["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out else 1.0
+            probs = (out["pred_logits"].sigmoid() * pres).squeeze(-1)[0]
+            masks_t = out["pred_masks"][0].sigmoid()
+            keep_idx = (probs >= confidence_threshold).nonzero(as_tuple=False).squeeze(-1)
+
+            if keep_idx.numel() > 0:
+                if heat_t is not None and isolate_top_instance:
+                    heat_up = F.interpolate(heat_t[None, None], size=masks_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                    cm = (masks_t[keep_idx] > 0.5).float()
+                    m_area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
+                    inter = (cm * heat_up[None]).sum(dim=(-2, -1))
+                    l28_f1 = (2.0 * inter) / (m_area + heat_up.sum().clamp(min=1.0))
+                    joint = probs[keep_idx] if float(heat_t.max().item()) < 0.25 else (probs[keep_idx] * (0.25 + 0.75 * l28_f1))
+                    best_q = int(keep_idx[joint.argmax()].item())
+                    m_low = (masks_t[best_q] > 0.5).float()
+                else:
+                    m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
+                m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
+            else:
+                m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+
+            # Build emerald overlay + amber attention visualization
+            base_f = frame_np.astype(np.float32) / 255.0
+            overlay = base_f.copy()
+            m_bool = m_full > 0.5
+            if m_bool.any():
+                emerald = np.array([16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0], dtype=np.float32)
+                overlay[m_bool] = overlay[m_bool] * 0.52 + emerald * 0.48
+
+            heat_vis = base_f.copy()
+            if heat_np.max() > 0.01:
+                h_rgb = np.zeros_like(base_f)
+                h_rgb[..., 0] = np.clip(heat_np * 2.0, 0, 1)
+                h_rgb[..., 1] = np.clip(heat_np * 2.0 - 0.5, 0, 1)
+                h_rgb[..., 2] = 0.23 * (1.0 - heat_np)
+                a = 0.55 * heat_np[..., None]
+                heat_vis = np.clip(base_f * (1.0 - a) + h_rgb * a, 0, 1)
+
+            out_masks.append(torch.from_numpy(m_full))
+            out_overlays.append(torch.from_numpy(overlay))
+            out_heats.append(torch.from_numpy(heat_vis))
+
+        return (torch.stack(out_masks, dim=0), torch.stack(out_overlays, dim=0), torch.stack(out_heats, dim=0))
+
+
+SUPER_SAM_NODE_CLASS_MAPPINGS = {
+    "H3SuperSAMLoader": H3SuperSAMLoader,
+    "H3SuperSAMSegment": H3SuperSAMSegment,
+}
+
+SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3SuperSAMLoader": "Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)",
+    "H3SuperSAMSegment": "Super SAM Segment (Image/Video + Ref Image)",
+}
