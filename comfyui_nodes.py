@@ -266,15 +266,22 @@ class MultiLayerFusion(nn.Module):
         return top + alpha * (blended * top_rms)
 
 
+class _MolmoEarlyExit(Exception):
+    """Internal control-flow signal to stop Molmo-3 right after the topmost hooked layer (skips blocks 28..35 + lm_head)."""
+
+
 def _forward_capture_layer(molmo_model, blocks, target_layer: int, **kwargs) -> torch.Tensor:
     captured = {}
 
     def _hook(_mod, _inp, out):
         captured["h"] = out[0] if isinstance(out, tuple) else out
+        raise _MolmoEarlyExit()
 
     handle = blocks[target_layer - 1].register_forward_hook(_hook)
     try:
         molmo_model(**kwargs, use_cache=False)
+    except _MolmoEarlyExit:
+        pass
     finally:
         handle.remove()
     return captured["h"]
@@ -283,15 +290,20 @@ def _forward_capture_layer(molmo_model, blocks, target_layer: int, **kwargs) -> 
 def _forward_capture_layers(molmo_model, blocks, donor_layers: list[int], **kwargs) -> list[torch.Tensor]:
     captured: dict[int, torch.Tensor] = {}
     handles = []
+    top_layer = max(donor_layers)
     for l_idx in donor_layers:
-        def _make_hook(layer_key: int):
+        def _make_hook(layer_key: int, stop_here: bool):
             def _hook(_mod, _inp, out):
                 captured[layer_key] = out[0] if isinstance(out, tuple) else out
+                if stop_here:
+                    raise _MolmoEarlyExit()
             return _hook
 
-        handles.append(blocks[l_idx - 1].register_forward_hook(_make_hook(l_idx)))
+        handles.append(blocks[l_idx - 1].register_forward_hook(_make_hook(l_idx, l_idx == top_layer)))
     try:
         molmo_model(**kwargs, use_cache=False)
+    except _MolmoEarlyExit:
+        pass
     finally:
         for h in handles:
             h.remove()
@@ -1103,12 +1115,19 @@ class H3SuperSAMSegmentAdvanced:
                     t_mean_dev = t_mean.to(dev)
 
             def _extract_states(im_in_pil: Image.Image, with_ref: bool):
+                # Resize Molmo-3's copy to native 384px (SigLIP2-384) to avoid unused high-res multi-crops
+                # (~2.5x-3x faster Molmo-3) while SAM 3.1 still receives full target_max_size (768px)!
+                if max(im_in_pil.size) > 384:
+                    sc_m = 384.0 / float(max(im_in_pil.size))
+                    im_molmo = im_in_pil.resize((max(16, int(im_in_pil.width * sc_m)), max(16, int(im_in_pil.height * sc_m))), Image.BILINEAR)
+                else:
+                    im_molmo = im_in_pil
                 if with_ref:
                     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                    imgs = [ref_pil, im_in_pil]
+                    imgs = [ref_pil, im_molmo]
                 else:
                     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                    imgs = [im_in_pil]
+                    imgs = [im_molmo]
                 text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
                 inputs = molmo_proc(images=imgs, text=text, return_tensors="pt")
                 inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
