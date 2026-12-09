@@ -1,0 +1,8 @@
+SAM 3 / SAM 3.1 Multiplex Weights License Notice
+
+The SAM 3.1 Multiplex weights (sam3.1_multiplex_fp16.safetensors) are derived from Meta's Segment Anything Model 3 (SAM 3) and are distributed under the Meta SAM License.
+Please refer to the official SAM 3 repository and license terms from Meta Platforms, Inc.:
+https://github.com/facebookresearch/sam3
+https://huggingface.co/facebook/sam3
+
+All SuperSAM bridge code, Plato's Key weights, Molmo3InstanceBridge, and ComfyUI nodes in this repository are licensed under Apache-2.0.

@@ -1,7 +1,7 @@
 [project]
 name = "supersam"
 description = "Super SAM: 100% pure internal-state Multi-Layer (L16+L22+L28) Plato's Key + Molmo3InstanceBridge connecting Molmo-3 4B directly into SAM 3.1 for 7-language prompts, visual attribute reasoning, external reference-image Re-ID, and fast video segmentation."
-version = "0.2.0"
+version = "0.2.1"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = [
@@ -12,6 +12,8 @@ dependencies = [
     "pillow>=10.0.0",
     "numpy>=1.26.0",
     "einops>=0.7.0",
+    "ftfy",
+    "regex",
 ]
 
 [project.urls]

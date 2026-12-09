@@ -175,22 +175,27 @@ class Molmo3InstanceBridge(nn.Module):
 
 
 def _ensure_sam3_importable():
-    """Locate sam3_lib from sibling comfyui-sam3 custom node or SAM3_LIB_PATH if not already on sys.path."""
-    candidates: list[Path] = []
+    """Ensure bundled sam3_lib (or SAM3_LIB_PATH / sibling ComfyUI-SAM3) is on sys.path."""
+    candidates: list[Path] = [
+        Path(__file__).resolve().parent,
+        Path(__file__).parent,
+    ]
     if os.environ.get("SAM3_LIB_PATH"):
         candidates.append(Path(os.environ["SAM3_LIB_PATH"]))
     for base in (Path(__file__).parent.parent, Path(__file__).resolve().parent.parent, Path.home() / "tools" / "ComfyUI" / "custom_nodes"):
-        candidates.append(base / "comfyui-sam3" / "nodes")
-        candidates.append(base / "comfyui-sam3")
+        for folder in ("comfyui-sam3", "ComfyUI-SAM3", "ComfyUI-TBG-SAM3"):
+            candidates.append(base / folder / "nodes")
+            candidates.append(base / folder)
     if folder_paths is not None:
         try:
             for cn in folder_paths.get_folder_paths("custom_nodes"):
-                candidates.append(Path(cn) / "comfyui-sam3" / "nodes")
-                candidates.append(Path(cn) / "comfyui-sam3")
+                for folder in ("comfyui-sam3", "ComfyUI-SAM3", "ComfyUI-TBG-SAM3"):
+                    candidates.append(Path(cn) / folder / "nodes")
+                    candidates.append(Path(cn) / folder)
         except Exception:
             pass
     for cand in candidates:
-        if cand.is_dir() and str(cand) not in sys.path:
+        if (cand / "sam3_lib").is_dir() and str(cand) not in sys.path:
             sys.path.insert(0, str(cand))
     if "iopath" not in sys.modules:
         _pm = types.SimpleNamespace(
