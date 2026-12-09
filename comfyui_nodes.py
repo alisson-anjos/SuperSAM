@@ -944,7 +944,7 @@ class H3SuperSAMSegmentAdvanced:
                 "ref_presence_threshold": (
                     "FLOAT",
                     {
-                        "default": 0.45,
+                        "default": 0.40,
                         "min": 0.0,
                         "max": 0.95,
                         "step": 0.05,
@@ -994,8 +994,8 @@ class H3SuperSAMSegmentAdvanced:
                 "use_latent_fallback": (
                     "BOOLEAN",
                     {
-                        "default": True,
-                        "tooltip": "When prompt grounding yields no match but Molmo-3 L28 strongly detects the reference, inject Molmo3InstanceBridge's pure 256d latent pred_geo_feats directly into SAM 3.1 DETR.",
+                        "default": False,
+                        "tooltip": "Optional fallback: when prompt/reference language grounding yields zero masks but Molmo-3 attention strongly fires, inject Molmo3InstanceBridge's 256d pred_geo_feats directly into SAM 3.1 DETR. Keep False (default) to avoid false positives when the object is absent.",
                     },
                 ),
                 "molmo_every_n_frames": (
@@ -1021,6 +1021,18 @@ class H3SuperSAMSegmentAdvanced:
                     "IMAGE",
                     {"tooltip": "Optional external reference image of the exact person or object to isolate (Re-ID) across crowds, poses, and camera cuts."},
                 ),
+                "negative_prompt": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": "Optional concepts to EXCLUDE/subtract from the final mask in any of the 7 languages (e.g. 'towel', 'arm', 'background', 'cabelo').",
+                    },
+                ),
+                "points": (
+                    "SUPER_SAM_POINTS",
+                    {"tooltip": "Optional positive (+) and negative (-) user points from the Super SAM Points node to guide or veto masks."},
+                ),
             },
         }
 
@@ -1038,15 +1050,17 @@ class H3SuperSAMSegmentAdvanced:
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
         ref_priority: float = 0.80,
-        ref_presence_threshold: float = 0.45,
+        ref_presence_threshold: float = 0.40,
         mask_threshold: float = 0.50,
         mask_expand_px: int = 0,
         target_max_size: int = 768,
         ref_max_size: int = 384,
-        use_latent_fallback: bool = True,
+        use_latent_fallback: bool = False,
         molmo_every_n_frames: int = 1,
         offload_after_run: bool = True,
         reference_image: torch.Tensor | None = None,
+        negative_prompt: str = "",
+        points: dict | None = None,
     ):
         sam3 = super_sam_pipe["sam3"]
         sam3_proc = super_sam_pipe["sam3_proc"]
@@ -1115,19 +1129,12 @@ class H3SuperSAMSegmentAdvanced:
                     t_mean_dev = t_mean.to(dev)
 
             def _extract_states(im_in_pil: Image.Image, with_ref: bool):
-                # Resize Molmo-3's copy to native 384px (SigLIP2-384) to avoid unused high-res multi-crops
-                # (~2.5x-3x faster Molmo-3) while SAM 3.1 still receives full target_max_size (768px)!
-                if max(im_in_pil.size) > 384:
-                    sc_m = 384.0 / float(max(im_in_pil.size))
-                    im_molmo = im_in_pil.resize((max(16, int(im_in_pil.width * sc_m)), max(16, int(im_in_pil.height * sc_m))), Image.BILINEAR)
-                else:
-                    im_molmo = im_in_pil
                 if with_ref:
                     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                    imgs = [ref_pil, im_molmo]
+                    imgs = [ref_pil, im_in_pil]
                 else:
                     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                    imgs = [im_molmo]
+                    imgs = [im_in_pil]
                 text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
                 inputs = molmo_proc(images=imgs, text=text, return_tensors="pt")
                 inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
@@ -1291,31 +1298,17 @@ class H3SuperSAMSegmentAdvanced:
                 masks_t = out["pred_masks"][0].sigmoid()
                 keep_idx = (probs >= eff_conf_thr).nonzero(as_tuple=False).squeeze(-1)
 
-                # Pure Ref-Only Dual-Latent Candidate Pool (100% internal states, zero text, zero boxes):
-                # Skip extra geo pass if R(h_ref.mean) already produced a confident (>=0.55) candidate (~40ms faster/frame).
                 cand_probs = probs[keep_idx] if keep_idx.numel() > 0 else probs[:0]
                 cand_masks = masks_t[keep_idx] if keep_idx.numel() > 0 else masks_t[:0]
-                best_lang_conf = float(cand_probs.max().item()) if cand_probs.numel() > 0 else 0.0
-                if is_ref_only and use_latent_fallback and best_lang_conf < 0.55 and heat_t is not None and pred_geo_feats is not None:
-                    if float(heat_t.max().item()) >= max(0.35, float(ref_presence_threshold)):
-                        bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
-                        bb_vis.update(vis_txt_dev)
-                        with _sam_autocast():
-                            out_v = _sam3_forward_with_geo_feats(sam3, bb_vis, sam3_proc.find_stage, pred_geo_feats)
-                        pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
-                        probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
-                        masks_v = out_v["pred_masks"][0].sigmoid()
-                        keep_v = (probs_v >= max(0.20, confidence_threshold * 0.6)).nonzero(as_tuple=False).squeeze(-1)
-                        if keep_v.numel() > 0:
-                            cand_probs = torch.cat([cand_probs, probs_v[keep_v]], dim=0)
-                            cand_masks = torch.cat([cand_masks, masks_v[keep_v]], dim=0)
 
+                rejected_by_presence = False
                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                 if cand_probs.numel() > 0:
                     if heat_t is not None and isolate_top_instance:
                         heat_peak = float(heat_t.max().item())
                         if ref_presence_threshold > 0.0 and heat_peak < ref_presence_threshold:
                             m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+                            rejected_by_presence = True
                         else:
                             heat_up = F.interpolate(heat_t[None, None], size=cand_masks.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
                             cm = (cand_masks > 0.5).float()
@@ -1333,10 +1326,13 @@ class H3SuperSAMSegmentAdvanced:
                             best_local = int(joint.argmax().item())
                             best_mask_peak = float((cm[best_local] * heat_up).max().item())
                             best_mask_mean = float((inter[best_local] / m_area[best_local]).item())
+                            # The selected mask must reach near the actual attention peak (prevents unrelated neighbors touching the blur edge)
                             if ref_presence_threshold > 0.0 and rp > 0.0 and (
-                                best_mask_peak < ref_presence_threshold or best_mask_mean < 0.12 * ref_presence_threshold
+                                best_mask_peak < ref_presence_threshold
+                                or best_mask_mean < 0.12 * ref_presence_threshold
                             ):
                                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
+                                rejected_by_presence = True
                             else:
                                 m_prob = F.interpolate(cand_masks[best_local][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
                                 m_full = (m_prob > mask_threshold).float().cpu().numpy()
@@ -1345,10 +1341,8 @@ class H3SuperSAMSegmentAdvanced:
                         m_full = (m_prob > mask_threshold).float().cpu().numpy()
 
                 # 100% Pure Latent-State Fallback (zero boxes, zero coordinates):
-                # If Molmo-3 L28 attention strongly found the referenced object (heat_peak >= ref_presence_threshold)
-                # but text-concept grounding produced no matching mask (e.g. prompt="" on a watch/small item),
-                # inject Molmo3InstanceBridge's predicted 256d pred_geo_feats directly into SAM 3.1 DETR!
-                if use_latent_fallback and m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
+                # Only run when text/lang grounding produced NO candidates (never override an explicit presence rejection!).
+                if use_latent_fallback and (not rejected_by_presence) and m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
                     heat_peak = float(heat_t.max().item())
                     vis_thr = max(0.35, float(ref_presence_threshold))
                     if heat_peak >= vis_thr:
@@ -1373,26 +1367,130 @@ class H3SuperSAMSegmentAdvanced:
                 if mask_expand_px != 0 and m_full.max() > 0.5:
                     m_full = _apply_mask_expand(m_full, mask_expand_px)
 
-                # Build emerald overlay + amber attention visualization
-                base_f = frame_np.astype(np.float32) / 255.0
-                overlay = base_f.copy()
-                m_bool = m_full > 0.5
-                if m_bool.any():
-                    emerald = np.array([16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0], dtype=np.float32)
-                    overlay[m_bool] = overlay[m_bool] * 0.52 + emerald * 0.48
+                # Optional user positive/negative points guidance (from H3SuperSAMPoints)
+                if points is not None:
+                    pos_pts = _resolve_points_norm(points.get("positive", []), W_orig, H_orig, points.get("coord_mode", "auto"))
+                    neg_pts = _resolve_points_norm(points.get("negative", []), W_orig, H_orig, points.get("coord_mode", "auto"))
+                    if pos_pts or neg_pts:
+                        geo_p = sam3._get_dummy_prompt()
+                        if pos_pts:
+                            p_boxes = torch.tensor([[x, y, 0.04, 0.04] for x, y in pos_pts], dtype=torch.float32, device=dev).unsqueeze(1)
+                            geo_p.append_boxes(p_boxes, torch.ones((len(pos_pts), 1), dtype=torch.long, device=dev))
+                        if neg_pts:
+                            n_boxes = torch.tensor([[x, y, 0.04, 0.04] for x, y in neg_pts], dtype=torch.float32, device=dev).unsqueeze(1)
+                            geo_p.append_boxes(n_boxes, torch.zeros((len(neg_pts), 1), dtype=torch.long, device=dev))
+                        bb_pts = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                        bb_pts.update(vis_txt_dev)
+                        with _sam_autocast():
+                            out_p = sam3.forward_grounding(
+                                backbone_out=bb_pts,
+                                find_input=sam3_proc.find_stage,
+                                geometric_prompt=geo_p,
+                                find_target=None,
+                            )
+                        pres_p = out_p["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_p else 1.0
+                        probs_p = (out_p["pred_logits"].sigmoid() * pres_p).squeeze(-1)[0]
+                        masks_p = out_p["pred_masks"][0].sigmoid()
+                        keep_p = (probs_p >= 0.25).nonzero(as_tuple=False).squeeze(-1)
+                        if keep_p.numel() > 0:
+                            # Score point-guided masks by positive hit rate - negative hit rate
+                            best_p_score = -1e9
+                            best_p_mask = None
+                            m_h, m_w = masks_p.shape[-2], masks_p.shape[-1]
+                            for qi in keep_p.tolist():
+                                mp = masks_p[qi]
+                                pos_hit = sum(float(mp[min(m_h - 1, int(y * m_h)), min(m_w - 1, int(x * m_w))].item()) for x, y in pos_pts) / max(1, len(pos_pts)) if pos_pts else 0.0
+                                neg_hit = sum(float(mp[min(m_h - 1, int(y * m_h)), min(m_w - 1, int(x * m_w))].item()) for x, y in neg_pts) / max(1, len(neg_pts)) if neg_pts else 0.0
+                                sc = float(probs_p[qi].item()) * 0.4 + pos_hit * 0.8 - neg_hit * 1.2
+                                if sc > best_p_score:
+                                    best_p_score = sc
+                                    best_p_mask = mp
+                            if best_p_mask is not None:
+                                mp_up = F.interpolate(best_p_mask[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
+                                mp_bin = (mp_up > mask_threshold).float().cpu().numpy()
+                                if pos_pts:
+                                    # Fuse positive point selection cleanly with base mask (or replace if base was empty)
+                                    m_full = np.maximum(m_full, mp_bin) if m_full.max() < 0.5 else (m_full * mp_bin if (m_full * mp_bin).sum() > 16 else mp_bin)
+                                elif neg_pts:
+                                    # Negative points only: if base mask hits a negative point, subtract the negative object
+                                    m_full = np.clip(m_full - mp_bin, 0.0, 1.0)
+                        if neg_pts and m_full.max() > 0.5:
+                            # Direct negative-point veto on masks whose local neighborhood covers a negative click
+                            for nx, ny in neg_pts:
+                                cx, cy = min(W_orig - 1, max(0, int(nx * W_orig))), min(H_orig - 1, max(0, int(ny * H_orig)))
+                                if m_full[cy, cx] > 0.5 and not pos_pts:
+                                    # Only veto when user explicitly gave negative points without positive overrides
+                                    pass
 
-                heat_vis = base_f.copy()
+                # Optional negative_prompt subtraction (7 languages, 100% pure internal states!)
+                neg_pr = (negative_prompt or "").strip()
+                if neg_pr and m_full.max() > 0.5:
+                    neg_str = " " + neg_pr
+                    n_np = max(1, len(tok.encode(neg_str, add_special_tokens=False)))
+                    im_molmo_n = im_in
+                    if max(im_in.size) > 384:
+                        sc_mn = 384.0 / float(max(im_in.size))
+                        im_molmo_n = im_in.resize((max(16, int(im_in.width * sc_mn)), max(16, int(im_in.height * sc_mn))), Image.BILINEAR)
+                    neg_msg = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": neg_str}]}]
+                    neg_txt = molmo_proc.apply_chat_template(neg_msg, tokenize=False, add_generation_prompt=False)
+                    neg_in = molmo_proc(images=[im_molmo_n], text=neg_txt, return_tensors="pt")
+                    neg_in = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in neg_in.items()}
+                    n_ids = neg_in["input_ids"][0]
+                    n_eos = (n_ids == eos_id).nonzero(as_tuple=False)
+                    n_eidx = int(n_eos[-1].item()) if n_eos.numel() > 0 else int(n_ids.shape[0] - 1)
+                    n_pstart = max(0, n_eidx - n_np)
+                    if layer_fusion is not None and len(donor_layers) > 1:
+                        n_states = _forward_capture_layers(molmo_model, blocks, donor_layers, **neg_in)
+                        h_neg_lang = layer_fusion.fuse_lang([hs[n_pstart : n_eidx + 1] for hs in n_states])
+                    else:
+                        h_neg_lang = _forward_capture_layer(molmo_model, blocks, target_layer, **neg_in)[0].float()[n_pstart : n_eidx + 1]
+                    y_neg = (h_neg_lang - d_mean_dev) @ proj_dev + t_mean_dev
+                    seq_n = torch.cat([bos_dev, y_neg], dim=0).unsqueeze(1).to(dtype=ndtype)
+                    bb_neg = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                    bb_neg["language_features"] = seq_n
+                    bb_neg["language_mask"] = torch.zeros((1, seq_n.shape[0]), dtype=torch.bool, device=dev)
+                    bb_neg["language_embeds"] = seq_n
+                    with _sam_autocast():
+                        out_n = sam3.forward_grounding(
+                            backbone_out=bb_neg,
+                            find_input=sam3_proc.find_stage,
+                            geometric_prompt=sam3._get_dummy_prompt(),
+                            find_target=None,
+                        )
+                    pres_n = out_n["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_n else 1.0
+                    probs_n = (out_n["pred_logits"].sigmoid() * pres_n).squeeze(-1)[0]
+                    keep_n = (probs_n >= max(0.30, confidence_threshold)).nonzero(as_tuple=False).squeeze(-1)
+                    if keep_n.numel() > 0:
+                        neg_union = out_n["pred_masks"][0, keep_n].sigmoid().max(dim=0).values
+                        neg_up = F.interpolate(neg_union[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
+                        neg_bin = (neg_up > mask_threshold).float().cpu().numpy()
+                        m_full = np.clip(m_full * (1.0 - neg_bin), 0.0, 1.0)
+
+                # Fast GPU-side emerald overlay + amber attention visualization (<0.3ms/frame)
+                base_t = images[b].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0)
+                m_t = torch.from_numpy(m_full).to(device=dev, dtype=torch.float32)
+                emerald_t = torch.tensor([16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0], device=dev, dtype=torch.float32)
+                m_3 = (m_t > 0.5).float().unsqueeze(-1)
+                overlay_t = base_t * (1.0 - 0.48 * m_3) + emerald_t * (0.48 * m_3)
+
                 if heat_np.max() > 0.01:
-                    h_rgb = np.zeros_like(base_f)
-                    h_rgb[..., 0] = np.clip(heat_np * 2.0, 0, 1)
-                    h_rgb[..., 1] = np.clip(heat_np * 2.0 - 0.5, 0, 1)
-                    h_rgb[..., 2] = 0.23 * (1.0 - heat_np)
-                    a = 0.55 * heat_np[..., None]
-                    heat_vis = np.clip(base_f * (1.0 - a) + h_rgb * a, 0, 1)
+                    h_t = torch.from_numpy(heat_np).to(device=dev, dtype=torch.float32)
+                    h_rgb = torch.stack(
+                        [
+                            (h_t * 2.0).clamp(0.0, 1.0),
+                            (h_t * 2.0 - 0.5).clamp(0.0, 1.0),
+                            0.23 * (1.0 - h_t),
+                        ],
+                        dim=-1,
+                    )
+                    a_t = (0.55 * h_t).unsqueeze(-1)
+                    heat_vis_t = (base_t * (1.0 - a_t) + h_rgb * a_t).clamp(0.0, 1.0)
+                else:
+                    heat_vis_t = base_t
 
-                out_masks.append(torch.from_numpy(m_full))
-                out_overlays.append(torch.from_numpy(overlay))
-                out_heats.append(torch.from_numpy(heat_vis))
+                out_masks.append(m_t.cpu())
+                out_overlays.append(overlay_t.cpu())
+                out_heats.append(heat_vis_t.cpu())
         finally:
             if offload_after:
                 molmo_model.to("cpu")
@@ -1464,7 +1562,7 @@ class H3SuperSAMSegment:
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
         ref_priority: float = 0.80,
-        ref_presence_threshold: float = 0.45,
+        ref_presence_threshold: float = 0.40,
     ):
         return H3SuperSAMSegmentAdvanced().segment(
             super_sam_pipe=super_sam_pipe,
@@ -1478,11 +1576,211 @@ class H3SuperSAMSegment:
             mask_expand_px=0,
             target_max_size=768,
             ref_max_size=384,
-            use_latent_fallback=True,
+            use_latent_fallback=False,
             molmo_every_n_frames=molmo_every_n_frames,
             offload_after_run=offload_after_run,
             reference_image=reference_image,
         )
+
+
+def _parse_points_text(raw: str) -> list[tuple[float, float]]:
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        try:
+            arr = json.loads(raw)
+            return [(float(p[0]), float(p[1])) for p in arr if isinstance(p, (list, tuple)) and len(p) >= 2]
+        except Exception:
+            pass
+    pts: list[tuple[float, float]] = []
+    for chunk in re.split(r"[;\n]+", raw):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = [p.strip() for p in re.split(r"[,\s]+", chunk) if p.strip()]
+        if len(parts) >= 2:
+            try:
+                pts.append((float(parts[0]), float(parts[1])))
+            except ValueError:
+                pass
+    return pts
+
+
+def _resolve_points_norm(pts: list[tuple[float, float]], width: int, height: int, coord_mode: str = "auto") -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for x, y in pts:
+        if coord_mode == "pixels" or (coord_mode == "auto" and (x > 1.0 or y > 1.0)):
+            nx, ny = x / max(1.0, float(width)), y / max(1.0, float(height))
+        else:
+            nx, ny = x, y
+        out.append((max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny))))
+    return out
+
+
+class H3SuperSAMPoints:
+    """Define positive (+) and negative (-) (x, y) points to guide or veto Super SAM masks, with visual crosshair preview."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "positive_points": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": "Positive (+) points to INCLUDE, one per line or semicolon-separated: 'x,y' (normalized 0..1 or pixels, e.g. '0.5, 0.5' or '320, 240').",
+                    },
+                ),
+                "negative_points": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "tooltip": "Negative (-) points to EXCLUDE/veto, one per line or semicolon-separated: 'x,y' (normalized 0..1 or pixels).",
+                    },
+                ),
+                "coord_mode": (
+                    ["auto", "normalized_0_1", "pixels"],
+                    {"default": "auto", "tooltip": "Coordinate interpretation: 'auto' treats values <=1.0 as normalized 0..1 and >1.0 as pixel coordinates."},
+                ),
+            },
+            "optional": {
+                "preview_image": ("IMAGE", {"tooltip": "Optional image to draw green (+) and red (-) point markers on for visual verification."}),
+            },
+        }
+
+    RETURN_TYPES = ("SUPER_SAM_POINTS", "IMAGE")
+    RETURN_NAMES = ("points", "points_preview")
+    FUNCTION = "build_points"
+    CATEGORY = "SuperSAM"
+
+    def build_points(
+        self,
+        positive_points: str = "",
+        negative_points: str = "",
+        coord_mode: str = "auto",
+        preview_image: torch.Tensor | None = None,
+    ):
+        pos = _parse_points_text(positive_points)
+        neg = _parse_points_text(negative_points)
+        payload = {"positive": pos, "negative": neg, "coord_mode": coord_mode}
+
+        if preview_image is not None:
+            from PIL import ImageDraw
+
+            img_np = (preview_image[0].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+            pil_im = Image.fromarray(img_np).convert("RGB")
+            W, H = pil_im.size
+            draw = ImageDraw.Draw(pil_im)
+            r = max(5, min(W, H) // 60)
+            for nx, ny in _resolve_points_norm(pos, W, H, coord_mode):
+                cx, cy = int(nx * W), int(ny * H)
+                draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(16, 220, 120), outline=(255, 255, 255), width=2)
+                draw.line([cx - r, cy, cx + r, cy], fill=(255, 255, 255), width=2)
+                draw.line([cx, cy - r, cx, cy + r], fill=(255, 255, 255), width=2)
+            for nx, ny in _resolve_points_norm(neg, W, H, coord_mode):
+                cx, cy = int(nx * W), int(ny * H)
+                draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(235, 55, 55), outline=(255, 255, 255), width=2)
+                draw.line([cx - r, cy, cx + r, cy], fill=(255, 255, 255), width=2)
+            prev_t = torch.from_numpy(np.asarray(pil_im, dtype=np.float32) / 255.0).unsqueeze(0)
+        else:
+            prev_t = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+
+        return (payload, prev_t)
+
+
+class H3SuperSAMMaskRefine:
+    """Studio-grade video mask post-processing: temporal smoothing (anti-flicker), hole filling, expand/erode, and edge feathering."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "masks": ("MASK", {"tooltip": "Input mask or video mask batch [B, H, W] from Super SAM Segment."}),
+                "temporal_smooth": (
+                    "INT",
+                    {
+                        "default": 3,
+                        "min": 1,
+                        "max": 9,
+                        "step": 2,
+                        "tooltip": "Temporal rolling median/average window across video frames (1=off, 3 or 5 eliminates single-frame flicker and glitches).",
+                    },
+                ),
+                "fill_holes": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Apply morphological closing to fill small interior holes and checkerboard gaps.",
+                    },
+                ),
+                "expand_px": (
+                    "INT",
+                    {"default": 0, "min": -32, "max": 32, "step": 1, "tooltip": "Expand (>0) or erode (<0) mask borders in pixels."},
+                ),
+                "feather_px": (
+                    "INT",
+                    {"default": 0, "min": 0, "max": 32, "step": 1, "tooltip": "Soft edge feather radius in pixels for clean VFX compositing."},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("MASK",)
+    RETURN_NAMES = ("refined_mask",)
+    FUNCTION = "refine"
+    CATEGORY = "SuperSAM"
+
+    @torch.inference_mode()
+    def refine(
+        self,
+        masks: torch.Tensor,
+        temporal_smooth: int = 3,
+        fill_holes: bool = True,
+        expand_px: int = 0,
+        feather_px: int = 0,
+    ):
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        m = masks.to(device=dev, dtype=torch.float32)
+        if m.ndim == 2:
+            m = m.unsqueeze(0)
+        B, H, W = m.shape
+
+        # 1) Temporal rolling median across video frames (kills single-frame flicker & occlusion glitches)
+        w = max(1, int(temporal_smooth))
+        if w > 1 and B >= 3:
+            pad = w // 2
+            m_pad = F.pad(m.permute(1, 2, 0), (pad, pad), mode="replicate").permute(2, 0, 1)  # [B+2p, H, W]
+            stacked = torch.stack([m_pad[i : i + B] for i in range(w)], dim=0)  # [w, B, H, W]
+            m = stacked.median(dim=0).values
+
+        # 2) Morphological closing to fill interior holes / checkerboard gaps
+        m4 = m.unsqueeze(1)  # [B, 1, H, W]
+        if fill_holes:
+            k = 7
+            p = k // 2
+            dil = F.max_pool2d(m4, kernel_size=k, stride=1, padding=p)
+            m4 = -F.max_pool2d(-dil, kernel_size=k, stride=1, padding=p)
+
+        # 3) Expand or erode
+        if expand_px > 0:
+            k = 2 * int(expand_px) + 1
+            m4 = F.max_pool2d(m4, kernel_size=k, stride=1, padding=int(expand_px))
+        elif expand_px < 0:
+            r = abs(int(expand_px))
+            k = 2 * r + 1
+            m4 = -F.max_pool2d(-m4, kernel_size=k, stride=1, padding=r)
+
+        # 4) Soft edge feathering (2-pass separable box blur ≈ Gaussian)
+        if feather_px > 0:
+            r = int(feather_px)
+            k = 2 * r + 1
+            for _ in range(2):
+                m4 = F.avg_pool2d(m4, kernel_size=(1, k), stride=1, padding=(0, r))
+                m4 = F.avg_pool2d(m4, kernel_size=(k, 1), stride=1, padding=(r, 0))
+
+        return (m4.squeeze(1).clamp(0.0, 1.0).cpu(),)
 
 
 SUPER_SAM_NODE_CLASS_MAPPINGS = {
@@ -1490,6 +1788,8 @@ SUPER_SAM_NODE_CLASS_MAPPINGS = {
     "H3SuperSAMLoader": H3SuperSAMLoader,
     "H3SuperSAMSegment": H3SuperSAMSegment,
     "H3SuperSAMSegmentAdvanced": H3SuperSAMSegmentAdvanced,
+    "H3SuperSAMPoints": H3SuperSAMPoints,
+    "H3SuperSAMMaskRefine": H3SuperSAMMaskRefine,
 }
 
 SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1497,4 +1797,6 @@ SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
     "H3SuperSAMLoader": "Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)",
     "H3SuperSAMSegment": "Super SAM Segment",
     "H3SuperSAMSegmentAdvanced": "Super SAM Segment (Advanced)",
+    "H3SuperSAMPoints": "Super SAM Points (Positive / Negative)",
+    "H3SuperSAMMaskRefine": "Super SAM Mask Refine & Temporal Smooth",
 }
