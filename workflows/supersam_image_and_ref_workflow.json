@@ -17,7 +17,7 @@
       "widgets_values": [
         "sam3.1_multiplex_fp16.safetensors",
         "Molmo3-4B",
-        "molmo3_4b_to_sam31_v81_universal.safetensors",
+        "molmo3_4b_to_sam31_v92_multilayer_L16_22_28.safetensors",
         "cuda",
         ""
       ]
@@ -70,10 +70,10 @@
       "outputs": [
         {"name": "mask", "type": "MASK", "links": [4], "slot_index": 0},
         {"name": "overlay_image", "type": "IMAGE", "links": [5], "slot_index": 1},
-        {"name": "l28_attention", "type": "IMAGE", "links": [6], "slot_index": 2}
+        {"name": "attention", "type": "IMAGE", "links": [6], "slot_index": 2}
       ],
       "properties": {"Node name for S&R": "H3SuperSAMSegment"},
-      "widgets_values": ["homem de jaqueta amarela", 0.30, true, 0.80, 0.30]
+      "widgets_values": ["homem de jaqueta amarela", 1, true]
     },
     {
       "id": 5,

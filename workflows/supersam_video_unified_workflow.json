@@ -16,7 +16,7 @@
       "title": "Super SAM Unified Loader (Single File)",
       "properties": {"Node name for S&R": "H3SuperSAMUnifiedLoader"},
       "widgets_values": [
-        "supersam_v81_molmo3_4b_int8_convrot_sam31.safetensors",
+        "supersam_molmo3_4b_int8_convrot.safetensors",
         "auto"
       ]
     },
@@ -98,7 +98,9 @@
       "title": "Super SAM Segment",
       "properties": {"Node name for S&R": "H3SuperSAMSegment"},
       "widgets_values": [
-        "pessoa"
+        "pessoa",
+        4,
+        true
       ]
     },
     {
