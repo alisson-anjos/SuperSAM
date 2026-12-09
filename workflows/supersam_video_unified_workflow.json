@@ -121,7 +121,7 @@
       ],
       "title": "Create Overlay Video (Original FPS)",
       "properties": {"Node name for S&R": "CreateVideo"},
-      "widgets_values": [30, "auto", "auto", "auto", "auto"]
+      "widgets_values": [30, "auto", "sRGB", "auto", "none"]
     },
     {
       "id": 7,
@@ -174,7 +174,7 @@
       ],
       "title": "Create Mask Video (Original FPS)",
       "properties": {"Node name for S&R": "CreateVideo"},
-      "widgets_values": [30, "auto", "auto", "auto", "auto"]
+      "widgets_values": [30, "auto", "sRGB", "auto", "none"]
     },
     {
       "id": 10,
@@ -212,7 +212,7 @@
       ],
       "title": "Create Attention Video (Original FPS)",
       "properties": {"Node name for S&R": "CreateVideo"},
-      "widgets_values": [30, "auto", "auto", "auto", "auto"]
+      "widgets_values": [30, "auto", "sRGB", "auto", "none"]
     },
     {
       "id": 12,
