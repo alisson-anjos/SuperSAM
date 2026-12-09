@@ -230,6 +230,195 @@ def _inject_saved_lora(blocks, attr_name: str, lora_tensors: dict[str, torch.Ten
     return loaded
 
 
+class UnifiedMolmo3BridgeV10(nn.Module):
+    """SuperSAM v10 Dual-Branch Unified Text + Reference Spatial Bridge.
+
+    100% pure internal states from Molmo-3 Multi-Layer (L16+L22+L28) -> SAM 3.1:
+      - Reference Branch (h_ref != None): Target-to-Ref Multi-Head Cross-Attention + 2D ResNet
+        for Ref+Text & Pure Ref-Only (prompt="").
+      - Text-Only Branch (h_ref == None): Prompt-to-Image 8-Head Spatial Cross-Attention
+        (softmax over all 196 image patches) + Hadamard (t_feat * p_global) + 2D ResNet
+        for live Text-Only attention heatmaps & complex referring-expression rescue.
+    """
+
+    def __init__(self, donor_dim: int = 2560, sam_dim: int = 256, mid_dim: int = 256, num_heads: int = 4):
+        super().__init__()
+        self.donor_dim = donor_dim
+        self.sam_dim = sam_dim
+        self.mid_dim = mid_dim
+        self.num_heads = num_heads
+
+        self.tgt_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.ref_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.prompt_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+
+        self.null_ref_token = nn.Parameter(torch.randn(1, mid_dim) * 0.02)
+        self.ref_type_emb = nn.Parameter(torch.randn(1, mid_dim) * 0.02)
+        self.txt_type_emb = nn.Parameter(torch.randn(1, mid_dim) * 0.02)
+        self.tgt_pos_emb = nn.Parameter(torch.randn(196, mid_dim) * 0.02)
+
+        self.cross_attn = nn.MultiheadAttention(mid_dim, num_heads, dropout=0.05, batch_first=True)
+        self.cross_norm = nn.LayerNorm(mid_dim)
+        self.cross_ffn = nn.Sequential(nn.Linear(mid_dim, mid_dim * 2), nn.GELU(), nn.Linear(mid_dim * 2, mid_dim))
+        self.ffn_norm = nn.LayerNorm(mid_dim)
+
+        self.spatial_in = nn.Sequential(nn.Conv2d(mid_dim * 3 + 3, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim), nn.GELU())
+        self.spatial_res1 = nn.Sequential(
+            nn.Conv2d(mid_dim, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim), nn.GELU(),
+            nn.Conv2d(mid_dim, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim),
+        )
+        self.spatial_out = nn.Sequential(
+            nn.Conv2d(mid_dim, mid_dim // 2, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim // 2), nn.GELU(),
+            nn.Conv2d(mid_dim // 2, 1, kernel_size=1),
+        )
+
+        self.txt_q_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.txt_k_proj = nn.Sequential(nn.LayerNorm(donor_dim), nn.Linear(donor_dim, mid_dim), nn.GELU())
+        self.txt_p2i_attn = nn.MultiheadAttention(mid_dim, 8, dropout=0.05, batch_first=True)
+        self.txt_spatial_in = nn.Sequential(nn.Conv2d(mid_dim * 2 + 10, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim), nn.GELU())
+        self.txt_spatial_res1 = nn.Sequential(
+            nn.Conv2d(mid_dim, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim), nn.GELU(),
+            nn.Conv2d(mid_dim, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim),
+        )
+        self.txt_spatial_res2 = nn.Sequential(
+            nn.Conv2d(mid_dim, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim), nn.GELU(),
+            nn.Conv2d(mid_dim, mid_dim, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim),
+        )
+        self.txt_spatial_out = nn.Sequential(
+            nn.Conv2d(mid_dim, mid_dim // 2, kernel_size=3, padding=1), nn.GroupNorm(8, mid_dim // 2), nn.GELU(),
+            nn.Conv2d(mid_dim // 2, 1, kernel_size=1),
+        )
+        self.txt_sam_refine_28 = nn.Sequential(
+            nn.Conv2d(sam_dim + 1, 128, kernel_size=3, padding=1),
+            nn.GroupNorm(8, 128),
+            nn.GELU(),
+            nn.Conv2d(128, 64, kernel_size=3, padding=1),
+            nn.GroupNorm(8, 64),
+            nn.GELU(),
+            nn.Conv2d(64, 1, kernel_size=1),
+        )
+        nn.init.zeros_(self.txt_sam_refine_28[-1].weight)
+        nn.init.zeros_(self.txt_sam_refine_28[-1].bias)
+        self.use_sam_refine_28 = False
+
+        self.box_token_head = nn.Sequential(
+            nn.Linear(sam_dim * 2 + mid_dim * 2, sam_dim * 2), nn.LayerNorm(sam_dim * 2), nn.GELU(), nn.Linear(sam_dim * 2, sam_dim),
+        )
+        self.cls_token_head = nn.Sequential(
+            nn.Linear(sam_dim * 2 + mid_dim * 2, sam_dim * 2), nn.LayerNorm(sam_dim * 2), nn.GELU(), nn.Linear(sam_dim * 2, sam_dim),
+        )
+        self.txt_box_token_head = nn.Sequential(
+            nn.Linear(sam_dim * 2 + mid_dim * 2, sam_dim * 2), nn.LayerNorm(sam_dim * 2), nn.GELU(), nn.Linear(sam_dim * 2, sam_dim),
+        )
+        self.txt_cls_token_head = nn.Sequential(
+            nn.Linear(sam_dim * 2 + mid_dim * 2, sam_dim * 2), nn.LayerNorm(sam_dim * 2), nn.GELU(), nn.Linear(sam_dim * 2, sam_dim),
+        )
+
+    def forward(self, h_ref, h_tgt, h_prompt, sam_img_feat, sam_pos_emb, sam_hw):
+        H, W = sam_hw
+        dev = h_tgt.device
+        if h_ref is not None:
+            t_feat = self.tgt_proj(h_tgt.float())
+            r_feat = self.ref_proj(h_ref.float())
+            ref_sim = (F.normalize(t_feat, dim=-1) @ F.normalize(r_feat, dim=-1).T).max(dim=-1).values
+            r_ctx = r_feat + self.ref_type_emb
+            r_global = r_feat.mean(dim=0)
+            if h_prompt is not None and h_prompt.numel() > 0:
+                p_tokens = self.prompt_proj(h_prompt.float())
+                txt_sim = (F.normalize(t_feat, dim=-1) @ F.normalize(p_tokens, dim=-1).T).max(dim=-1).values
+                ctx_tokens = torch.cat([r_ctx, p_tokens + self.txt_type_emb], dim=0)
+                p_global = p_tokens.mean(dim=0)
+            else:
+                txt_sim = torch.zeros((196,), dtype=torch.float32, device=dev)
+                ctx_tokens = r_ctx
+                p_global = torch.zeros((self.mid_dim,), dtype=torch.float32, device=dev)
+            q = (t_feat + self.tgt_pos_emb).unsqueeze(0)
+            kv = ctx_tokens.unsqueeze(0)
+            att_out, _ = self.cross_attn(q, kv, kv, need_weights=False)
+            t_att = self.cross_norm(t_feat + att_out.squeeze(0))
+            t_att = self.ffn_norm(t_att + self.cross_ffn(t_att))
+            global_ctx = r_global + p_global
+            x = self.spatial_in(torch.cat([
+                t_feat.transpose(0, 1).view(1, -1, 14, 14),
+                t_att.transpose(0, 1).view(1, -1, 14, 14),
+                global_ctx.view(1, -1, 1, 1).expand(1, -1, 14, 14),
+                ref_sim.view(1, 1, 14, 14),
+                txt_sim.view(1, 1, 14, 14),
+                torch.ones((1, 1, 14, 14), dtype=torch.float32, device=dev),
+            ], dim=1))
+            x = F.gelu(x + self.spatial_res1(x))
+            attn_logits_14 = self.spatial_out(x)
+            molmo_feats = t_att
+        else:
+            tk = self.txt_k_proj(h_tgt.float())
+            tq = self.txt_q_proj(h_prompt.float())
+            p_global = tq.mean(dim=0)
+            _, p2i_w = self.txt_p2i_attn(
+                tq.unsqueeze(0),
+                (tk + self.tgt_pos_emb).unsqueeze(0),
+                tk.unsqueeze(0),
+                need_weights=True,
+                average_attn_weights=False,
+            )
+            head_maps = p2i_w.mean(dim=2).view(1, 8, 14, 14) * 196.0
+            sim_mat = F.normalize(tk, dim=-1) @ F.normalize(tq, dim=-1).T
+            sim_max = sim_mat.max(dim=-1).values.view(1, 1, 14, 14)
+            sim_mean = sim_mat.mean(dim=-1).view(1, 1, 14, 14)
+            hadamard = (tk * p_global.unsqueeze(0)).transpose(0, 1).view(1, -1, 14, 14)
+            tk_2d = tk.transpose(0, 1).view(1, -1, 14, 14)
+            x = self.txt_spatial_in(torch.cat([tk_2d, hadamard, head_maps, sim_max, sim_mean], dim=1))
+            x = F.gelu(x + self.txt_spatial_res1(x))
+            x = F.gelu(x + self.txt_spatial_res2(x))
+            attn_14 = self.txt_spatial_out(x)
+            attn_w_14 = F.softmax(attn_14.flatten(2), dim=-1)
+            if self.use_sam_refine_28:
+                attn_28_base = F.interpolate(attn_14, size=(28, 28), mode="bilinear", align_corners=False)
+                sam_2d = sam_img_feat[:, 0, :].float().transpose(0, 1).view(1, self.sam_dim, H, W)
+                sam_28 = F.adaptive_avg_pool2d(sam_2d, (28, 28))
+                attn_logits_out = attn_28_base + self.txt_sam_refine_28(torch.cat([sam_28, attn_28_base], dim=1))
+            else:
+                attn_logits_out = attn_14
+            molmo_feats = tk
+            global_ctx = p_global
+
+        if h_ref is not None:
+            attn_w_14 = F.softmax(attn_logits_14.flatten(2), dim=-1)
+            attn_logits_out = attn_logits_14
+        attn_hw = F.interpolate(attn_logits_out, size=(H, W), mode="bilinear", align_corners=False)
+        attn_w_hw = F.softmax(attn_hw.flatten(2), dim=-1).squeeze(0)
+        pooled_sam_f = (attn_w_hw @ sam_img_feat[:, 0, :].float()).squeeze(0)
+        pooled_sam_p = (attn_w_hw @ sam_pos_emb[:, 0, :].float()).squeeze(0)
+        pooled_molmo = (attn_w_14.squeeze(0) @ molmo_feats).squeeze(0)
+        fused = torch.cat([pooled_sam_f, pooled_sam_p, pooled_molmo, global_ctx], dim=-1)
+        if h_ref is not None:
+            pred_geo = torch.stack([self.box_token_head(fused), self.cls_token_head(fused)], dim=0).unsqueeze(1)
+        else:
+            pred_geo = torch.stack([self.txt_box_token_head(fused), self.txt_cls_token_head(fused)], dim=0).unsqueeze(1)
+        return pred_geo, attn_logits_out
+
+
+def _build_instance_bridge(bridge_sd: dict, donor_dim: int, device: torch.device):
+    """Auto-detects v10/v11/v12 Unified Dual-Branch bridge vs v8/v9.2 Molmo3InstanceBridge."""
+    if not bridge_sd:
+        return None
+    if "txt_p2i_attn.in_proj_weight" in bridge_sd:
+        br = UnifiedMolmo3BridgeV10(donor_dim=donor_dim, sam_dim=256, mid_dim=256, num_heads=4).to(device)
+        sd_load = dict(bridge_sd)
+        # Backward-compat with v10.3 checkpoints that shared box_token_head/cls_token_head
+        if "txt_box_token_head.0.weight" not in sd_load:
+            for k, v in list(sd_load.items()):
+                if k.startswith("box_token_head.") or k.startswith("cls_token_head."):
+                    sd_load["txt_" + k] = v
+        has_28 = "txt_sam_refine_28.0.weight" in sd_load
+        br.use_sam_refine_28 = has_28
+        br.load_state_dict(sd_load, strict=has_28)
+    else:
+        br = Molmo3InstanceBridge(donor_dim=donor_dim, sam_dim=256, mid_dim=256).to(device)
+        br.load_state_dict(bridge_sd, strict=True)
+    br.eval()
+    return br
+
+
 class MultiLayerFusion(nn.Module):
     """Learnable scale-matched multi-layer fusion over donor VLM hidden states (e.g. L16 + L22 + L28)."""
 
@@ -724,11 +913,7 @@ class H3SuperSAMUnifiedLoader:
             alpha = float(meta.get("lora_alpha", rank))
             _inject_saved_lora(blocks, attr_name, lora_tensors, rank, alpha, resident_dev)
 
-        bridge = None
-        if bridge_sd:
-            bridge = Molmo3InstanceBridge(donor_dim=2560, sam_dim=256, mid_dim=256).to(resident_dev)
-            bridge.load_state_dict(bridge_sd, strict=True)
-            bridge.eval()
+        bridge = _build_instance_bridge(bridge_sd, int(R.shape[0]), resident_dev)
 
         layer_fusion = None
         if fusion_sd and len(layers) > 1:
@@ -752,6 +937,7 @@ class H3SuperSAMUnifiedLoader:
             "target_mean": target_mean,
             "bridge": bridge,
             "layer_fusion": layer_fusion,
+            "text_uses_gen_prompt": str(meta.get("text_uses_gen_prompt", "false")).lower() == "true",
             "device": dev,
             "memory_mode": memory_mode,
         }
@@ -851,11 +1037,7 @@ class H3SuperSAMLoader:
         if lora_tensors:
             _inject_saved_lora(blocks, attr_name, lora_tensors, rank, alpha, dev)
 
-        bridge = None
-        if bridge_sd:
-            bridge = Molmo3InstanceBridge(donor_dim=2560, sam_dim=256, mid_dim=256).to(dev)
-            bridge.load_state_dict(bridge_sd, strict=True)
-            bridge.eval()
+        bridge = _build_instance_bridge(bridge_sd, int(R.shape[0]), dev)
 
         layer_fusion = None
         if fusion_sd and len(layers) > 1:
@@ -879,6 +1061,7 @@ class H3SuperSAMLoader:
             "target_mean": target_mean,
             "bridge": bridge,
             "layer_fusion": layer_fusion,
+            "text_uses_gen_prompt": str(meta.get("text_uses_gen_prompt", "false")).lower() == "true",
             "device": dev,
         }
         return (pipe,)
@@ -1029,7 +1212,11 @@ class H3SuperSAMSegmentAdvanced:
             "optional": {
                 "reference_image": (
                     "IMAGE",
-                    {"tooltip": "Optional external reference image of the exact person or object to isolate (Re-ID) across crowds, poses, and camera cuts."},
+                    {"tooltip": "Optional external reference image(s) of the exact person or object to isolate (Re-ID) across crowds, poses, and camera cuts. Supports 1 or multiple angles via ImageBatch (up to 8 refs)."},
+                ),
+                "negative_reference_image": (
+                    "IMAGE",
+                    {"tooltip": "Optional negative reference image(s) of a person or object to EXCLUDE/suppress from attention and subtract from the final mask (supports 1-4 refs via ImageBatch)."},
                 ),
                 "negative_prompt": (
                     "STRING",
@@ -1070,6 +1257,7 @@ class H3SuperSAMSegmentAdvanced:
         offload_after_run: bool = True,
         chunk_frames: int = 0,
         reference_image: torch.Tensor | None = None,
+        negative_reference_image: torch.Tensor | None = None,
         negative_prompt: str = "",
         points: dict | None = None,
         _pbar=None,
@@ -1106,6 +1294,7 @@ class H3SuperSAMSegmentAdvanced:
                     offload_after_run=offload_after_run if is_last else False,
                     chunk_frames=0,
                     reference_image=reference_image,
+                    negative_reference_image=negative_reference_image,
                     negative_prompt=negative_prompt,
                     points=points,
                     _pbar=_pbar,
@@ -1145,13 +1334,28 @@ class H3SuperSAMSegmentAdvanced:
         n_p = max(1, len(tok.encode(prompt_str, add_special_tokens=False)))
         eos_id = getattr(tok, "eos_token_id", 151645)
 
-        ref_pil = None
+        ref_pils: list[Image.Image] = []
         if reference_image is not None:
-            ref_np = (reference_image[0].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
-            ref_pil = Image.fromarray(ref_np).convert("RGB")
-            if max(ref_pil.size) > ref_max_size:
-                sc = float(ref_max_size) / max(ref_pil.size)
-                ref_pil = ref_pil.resize((int(ref_pil.width * sc), int(ref_pil.height * sc)), Image.LANCZOS)
+            n_refs = min(int(reference_image.shape[0]), 8)
+            for r_i in range(n_refs):
+                ref_np = (reference_image[r_i].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+                rp_im = Image.fromarray(ref_np).convert("RGB")
+                if max(rp_im.size) > ref_max_size:
+                    sc = float(ref_max_size) / max(rp_im.size)
+                    rp_im = rp_im.resize((int(rp_im.width * sc), int(rp_im.height * sc)), Image.LANCZOS)
+                ref_pils.append(rp_im)
+        ref_pil = ref_pils[0] if ref_pils else None
+
+        neg_ref_pils: list[Image.Image] = []
+        if negative_reference_image is not None:
+            n_nrefs = min(int(negative_reference_image.shape[0]), 4)
+            for r_i in range(n_nrefs):
+                nref_np = (negative_reference_image[r_i].detach().cpu().numpy().clip(0, 1) * 255.0).astype(np.uint8)
+                nrp_im = Image.fromarray(nref_np).convert("RGB")
+                if max(nrp_im.size) > ref_max_size:
+                    sc = float(ref_max_size) / max(nrp_im.size)
+                    nrp_im = nrp_im.resize((int(nrp_im.width * sc), int(nrp_im.height * sc)), Image.LANCZOS)
+                neg_ref_pils.append(nrp_im)
 
         out_masks, out_overlays, out_heats = [], [], []
         B, H_orig, W_orig, _ = images.shape
@@ -1183,14 +1387,19 @@ class H3SuperSAMSegmentAdvanced:
                     d_mean_dev = d_mean.to(dev)
                     t_mean_dev = t_mean.to(dev)
 
+            text_uses_gen_prompt = bool(super_sam_pipe.get("text_uses_gen_prompt", False))
+
             def _extract_states(im_in_pil: Image.Image, with_ref: bool):
+                use_gen_p = (not with_ref) and text_uses_gen_prompt and isinstance(bridge, UnifiedMolmo3BridgeV10)
                 if with_ref:
-                    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": prompt_str}]}]
-                    imgs = [ref_pil, im_in_pil]
+                    n_r = len(ref_pils)
+                    messages = [{"role": "user", "content": [{"type": "image"} for _ in range(n_r + 1)] + [{"type": "text", "text": prompt_str}]}]
+                    imgs = ref_pils + [im_in_pil]
                 else:
-                    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str}]}]
+                    n_r = 0
+                    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_str.strip() if use_gen_p else prompt_str}]}]
                     imgs = [im_in_pil]
-                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                text = molmo_proc.apply_chat_template(messages, tokenize=False, add_generation_prompt=use_gen_p)
                 inputs = molmo_proc(images=imgs, text=text, return_tensors="pt")
                 inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
                 input_ids = inputs["input_ids"][0]
@@ -1201,24 +1410,38 @@ class H3SuperSAMSegmentAdvanced:
                 if layer_fusion is not None and len(donor_layers) > 1:
                     layer_states = _forward_capture_layers(molmo_model, blocks, donor_layers, **inputs)
                     prompt_states = [hs[p_start : eos_idx + 1] for hs in layer_states]
-                    h_prompt_sp = layer_fusion.fuse_spatial(prompt_states)
                     h_prompt_lang = layer_fusion.fuse_lang(prompt_states)
                     if with_ref:
+                        h_prompt_sp = layer_fusion.fuse_spatial(prompt_states)
                         low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
-                        ref_states = [hs.index_select(0, low_pos[:196]) for hs in layer_states]
-                        tgt_states = [hs.index_select(0, low_pos[196:392]) for hs in layer_states]
+                        ref_end = n_r * 196
+                        ref_states = [hs.index_select(0, low_pos[:ref_end]) for hs in layer_states]
+                        tgt_states = [hs.index_select(0, low_pos[ref_end : ref_end + 196]) for hs in layer_states]
                         h_ref_sp = layer_fusion.fuse_spatial(ref_states)
                         h_tgt_sp = layer_fusion.fuse_spatial(tgt_states)
                         h_ref_lang = layer_fusion.fuse_lang(ref_states)
                         return h_ref_sp, h_tgt_sp, h_prompt_sp, h_prompt_lang, h_ref_lang
+                    if isinstance(bridge, UnifiedMolmo3BridgeV10):
+                        low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)[:196]
+                        tgt_states = [hs.index_select(0, low_pos) for hs in layer_states]
+                        h_tgt_sp = layer_fusion.fuse_spatial(tgt_states)
+                        if use_gen_p:
+                            after_img = int(low_pos[-1].item()) + 1 if low_pos.numel() > 0 else 0
+                            sp_start = max(after_img, int(input_ids.shape[0]) - 48)
+                            h_prompt_sp = layer_fusion.fuse_spatial([hs[sp_start:] for hs in layer_states])
+                        else:
+                            h_prompt_sp = layer_fusion.fuse_spatial(prompt_states)
+                        return None, h_tgt_sp, h_prompt_sp, h_prompt_lang, None
+                    h_prompt_sp = layer_fusion.fuse_spatial(prompt_states)
                     return None, None, h_prompt_sp, h_prompt_lang, None
 
                 h_all = _forward_capture_layer(molmo_model, blocks, target_layer, **inputs)[0].float()
                 h_prompt = h_all[p_start : eos_idx + 1]
                 if with_ref:
                     low_pos = (input_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
-                    h_ref = h_all.index_select(0, low_pos[:196])
-                    h_tgt = h_all.index_select(0, low_pos[196:392])
+                    ref_end = n_r * 196
+                    h_ref = h_all.index_select(0, low_pos[:ref_end])
+                    h_tgt = h_all.index_select(0, low_pos[ref_end : ref_end + 196])
                     return h_ref, h_tgt, h_prompt, h_prompt, h_ref
                 return None, None, h_prompt, h_prompt, None
 
@@ -1310,18 +1533,53 @@ class H3SuperSAMSegmentAdvanced:
                 heat_np = np.zeros((H_orig, W_orig), dtype=np.float32)
 
                 h_ref, h_tgt, h_prompt_sp, h_prompt_lang, h_ref_lang = _get_frame_states(b)
-                if ref_pil is not None and bridge is not None:
+                has_v10_text = (ref_pil is None) and isinstance(bridge, UnifiedMolmo3BridgeV10) and (h_tgt is not None) and bool(prompt_str)
+                if (ref_pil is not None and bridge is not None) or has_v10_text:
                     bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                     bb_v.update(vis_txt_dev)
                     with _sam_autocast():
                         _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
-                    pred_geo_feats, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt_sp, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
+                    h_ref_in = h_ref if ref_pil is not None else None
+                    h_pr_in = h_prompt_sp if (prompt_str or not isinstance(bridge, UnifiedMolmo3BridgeV10)) else None
+                    pred_geo_feats, attn_logits_14 = bridge(h_ref_in, h_tgt, h_pr_in, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
                     heat_t = attn_logits_14[0, 0].sigmoid()
                     heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
                 else:
                     h_ref_lang = None
                     pred_geo_feats = None
                     heat_t = None
+
+                # Optional negative_reference_image (suppresses unwanted subject from positive attention & subtracts its mask!)
+                neg_heat_t = None
+                neg_pred_geo = None
+                if neg_ref_pils and bridge is not None:
+                    n_nr = len(neg_ref_pils)
+                    n_msgs = [{"role": "user", "content": [{"type": "image"} for _ in range(n_nr + 1)] + [{"type": "text", "text": " object"}]}]
+                    n_txt = molmo_proc.apply_chat_template(n_msgs, tokenize=False, add_generation_prompt=False)
+                    n_inp = molmo_proc(images=neg_ref_pils + [im_in], text=n_txt, return_tensors="pt")
+                    n_inp = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in n_inp.items()}
+                    n_ids = n_inp["input_ids"][0]
+                    n_low = (n_ids == LOW_RES_TOKEN_ID).nonzero(as_tuple=False).squeeze(-1)
+                    n_ref_end = n_nr * 196
+                    if layer_fusion is not None and len(donor_layers) > 1:
+                        n_ls = _forward_capture_layers(molmo_model, blocks, donor_layers, **n_inp)
+                        h_nref = layer_fusion.fuse_spatial([hs.index_select(0, n_low[:n_ref_end]) for hs in n_ls])
+                        h_ntgt = layer_fusion.fuse_spatial([hs.index_select(0, n_low[n_ref_end : n_ref_end + 196]) for hs in n_ls])
+                    else:
+                        n_all = _forward_capture_layer(molmo_model, blocks, target_layer, **n_inp)[0].float()
+                        h_nref = n_all.index_select(0, n_low[:n_ref_end])
+                        h_ntgt = n_all.index_select(0, n_low[n_ref_end : n_ref_end + 196])
+                    bb_nv = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                    bb_nv.update(vis_txt_dev)
+                    with _sam_autocast():
+                        _, n_img_f, n_pos_e, n_fsz = sam3._get_img_feats(bb_nv, sam3_proc.find_stage.img_ids)
+                    h_np_in = None if isinstance(bridge, UnifiedMolmo3BridgeV10) else h_ntgt.mean(dim=0, keepdim=True)
+                    neg_pred_geo, neg_attn_14 = bridge(h_nref, h_ntgt, h_np_in, n_img_f[-1], n_pos_e[-1], tuple(n_fsz[-1]))
+                    neg_heat_t = neg_attn_14[0, 0].sigmoid()
+                    if heat_t is not None:
+                        nh_match = F.interpolate(neg_heat_t[None, None], size=heat_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0] if neg_heat_t.shape != heat_t.shape else neg_heat_t
+                        heat_t = (heat_t - 0.85 * nh_match).clamp(0.0, 1.0)
+                        heat_np = F.interpolate(heat_t[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
 
                 # Pure Language-Space Projection:
                 # When prompt is empty (Ref-Only mode), project the reference image's own visual hidden states
@@ -1359,7 +1617,7 @@ class H3SuperSAMSegmentAdvanced:
                 rejected_by_presence = False
                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                 if cand_probs.numel() > 0:
-                    if heat_t is not None and isolate_top_instance:
+                    if ref_pil is not None and heat_t is not None and isolate_top_instance:
                         heat_peak = float(heat_t.max().item())
                         if ref_presence_threshold > 0.0 and heat_peak < ref_presence_threshold:
                             m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
@@ -1392,16 +1650,24 @@ class H3SuperSAMSegmentAdvanced:
                                 m_prob = F.interpolate(cand_masks[best_local][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
                                 m_full = (m_prob > mask_threshold).float().cpu().numpy()
                     else:
+                        if has_v10_text and text_uses_gen_prompt and heat_t is not None and cand_masks.shape[0] > 1:
+                            heat_peak_txt = float(heat_t.max().item())
+                            if heat_peak_txt >= 0.70:
+                                heat_up_txt = F.interpolate(heat_t[None, None], size=cand_masks.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                                cm_txt = (cand_masks > 0.5).float()
+                                pk_per_mask = (cm_txt * heat_up_txt[None]).amax(dim=(-2, -1))
+                                keep_txt = (pk_per_mask >= 0.50 * heat_peak_txt).nonzero(as_tuple=False).squeeze(-1)
+                                if keep_txt.numel() > 0:
+                                    cand_masks = cand_masks[keep_txt]
                         m_prob = F.interpolate(cand_masks.max(dim=0).values[None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
                         m_full = (m_prob > mask_threshold).float().cpu().numpy()
 
                 # 100% Pure Latent-State Fallback (zero boxes, zero coordinates):
-                # Only run when text/lang grounding produced NO candidates, with strict peak & mean-overlap gating
-                # so real Ref-Only subjects (e.g. a person entering a crowd with prompt="") are cleanly segmented
-                # while unrelated edge-bleed objects (e.g. a towel next to a bare arm) are strictly rejected.
-                if use_latent_fallback and (not rejected_by_presence) and m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
+                # Runs for Ref-Only/Ref+Text AND v11 Open-World Text-Only (trained on RefCOCO/+/g with 0.00 neg FP).
+                allow_v11_text_rescue = has_v10_text and text_uses_gen_prompt
+                if use_latent_fallback and (not rejected_by_presence) and m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ((ref_pil is not None and ref_priority > 0.0) or allow_v11_text_rescue):
                     heat_peak = float(heat_t.max().item())
-                    vis_thr = max(0.70, float(ref_presence_threshold))
+                    vis_thr = 0.55 if allow_v11_text_rescue else max(0.70, float(ref_presence_threshold))
                     if heat_peak >= vis_thr:
                         bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                         bb_vis.update(vis_txt_dev)
@@ -1411,6 +1677,8 @@ class H3SuperSAMSegmentAdvanced:
                         probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
                         masks_v = out_v["pred_masks"][0].sigmoid()
                         keep_v = (probs_v >= max(0.20, confidence_threshold * 0.6)).nonzero(as_tuple=False).squeeze(-1)
+                        if keep_v.numel() == 0 and has_v10_text:
+                            keep_v = probs_v.topk(min(5, probs_v.numel())).indices
                         if keep_v.numel() > 0:
                             heat_up_v = F.interpolate(heat_t[None, None], size=masks_v.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
                             cm_v = (masks_v[keep_v] > mask_threshold).float()
@@ -1420,7 +1688,9 @@ class H3SuperSAMSegmentAdvanced:
                             best_vi = int((0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax().item())
                             best_v_peak = float((cm_v[best_vi] * heat_up_v).max().item())
                             best_v_mean = float((inter_v[best_vi] / m_area_v[best_vi]).item())
-                            if best_v_peak >= vis_thr and best_v_mean >= 0.20:
+                            min_peak_req = 0.50 if has_v10_text else vis_thr
+                            min_mean_req = 0.15 if has_v10_text else 0.20
+                            if best_v_peak >= min_peak_req and best_v_mean >= min_mean_req:
                                 best_v = int(keep_v[best_vi].item())
                                 m_prob_v = F.interpolate(masks_v[best_v][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
                                 m_full = (m_prob_v > mask_threshold).float().cpu().numpy()
@@ -1482,6 +1752,26 @@ class H3SuperSAMSegmentAdvanced:
                                 if m_full[cy, cx] > 0.5 and not pos_pts:
                                     # Only veto when user explicitly gave negative points without positive overrides
                                     pass
+
+                # Optional negative_reference_image mask subtraction (cuts out the negative subject cleanly!)
+                if neg_heat_t is not None and neg_pred_geo is not None and m_full.max() > 0.5:
+                    neg_pk = float(neg_heat_t.max().item())
+                    if neg_pk >= max(0.50, float(ref_presence_threshold)):
+                        bb_nv = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                        bb_nv.update(vis_txt_dev)
+                        with _sam_autocast():
+                            out_nv = _sam3_forward_with_geo_feats(sam3, bb_nv, sam3_proc.find_stage, neg_pred_geo)
+                        probs_nv = out_nv["pred_logits"][0].float().sigmoid().squeeze(-1)
+                        masks_nv = out_nv["pred_masks"][0].float().sigmoid()
+                        top_nv = probs_nv.topk(min(5, probs_nv.numel())).indices
+                        nheat_up = F.interpolate(neg_heat_t[None, None], size=masks_nv.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                        cm_nv = (masks_nv[top_nv] > mask_threshold).float()
+                        inter_nv = (cm_nv * nheat_up[None]).sum(dim=(-2, -1))
+                        f1_nv = (2.0 * inter_nv) / (cm_nv.sum(dim=(-2, -1)).clamp(min=1.0) + nheat_up.sum().clamp(min=1.0))
+                        best_nvi = int((0.30 * probs_nv[top_nv] + 0.70 * f1_nv).argmax().item())
+                        if float((cm_nv[best_nvi] * nheat_up).max().item()) >= 0.45:
+                            nm_up = F.interpolate(masks_nv[top_nv[best_nvi]][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
+                            m_full = np.clip(m_full - (nm_up > mask_threshold).float().cpu().numpy(), 0.0, 1.0)
 
                 # Optional negative_prompt subtraction (7 languages, 100% pure internal states!)
                 neg_pr = (negative_prompt or "").strip()
@@ -1586,7 +1876,11 @@ class H3SuperSAMSegment:
             "optional": {
                 "reference_image": (
                     "IMAGE",
-                    {"tooltip": "Optional external reference image of the exact person or object to isolate across crowds, poses, and camera cuts."},
+                    {"tooltip": "Optional external reference image(s) of the exact person or object to isolate across crowds, poses, and camera cuts. Supports 1 or multiple angles via ImageBatch (up to 8 refs)."},
+                ),
+                "negative_reference_image": (
+                    "IMAGE",
+                    {"tooltip": "Optional negative reference image(s) of a person or object to EXCLUDE/suppress from attention and subtract from the final mask (supports 1-4 refs via ImageBatch)."},
                 ),
                 "molmo_every_n_frames": (
                     "INT",
@@ -1649,6 +1943,7 @@ class H3SuperSAMSegment:
         images: torch.Tensor,
         prompt: str = "pessoa",
         reference_image: torch.Tensor | None = None,
+        negative_reference_image: torch.Tensor | None = None,
         molmo_every_n_frames: int = 1,
         ref_priority: float = 0.80,
         ref_presence_threshold: float = 0.40,
@@ -1675,6 +1970,7 @@ class H3SuperSAMSegment:
             offload_after_run=offload_after_run,
             chunk_frames=chunk_frames,
             reference_image=reference_image,
+            negative_reference_image=negative_reference_image,
         )
 
 
