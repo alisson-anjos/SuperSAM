@@ -1,6 +1,6 @@
 {
-  "last_node_id": 12,
-  "last_link_id": 17,
+  "last_node_id": 13,
+  "last_link_id": 18,
   "nodes": [
     {
       "id": 1,
@@ -59,6 +59,24 @@
       "properties": {"Node name for S&R": "GetVideoComponents"}
     },
     {
+      "id": 13,
+      "type": "ImageFromBatch",
+      "pos": [430, 380],
+      "size": [240, 110],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"name": "image", "type": "IMAGE", "link": 3}
+      ],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [18], "slot_index": 0}
+      ],
+      "title": "Get Image from Batch (Limit 240f ≈ 10s @ 24fps)",
+      "properties": {"Node name for S&R": "ImageFromBatch"},
+      "widgets_values": [0, 240]
+    },
+    {
       "id": 4,
       "type": "LoadImage",
       "pos": [40, 580],
@@ -87,7 +105,7 @@
       "mode": 0,
       "inputs": [
         {"name": "super_sam_pipe", "type": "SUPER_SAM_PIPE", "link": 1},
-        {"name": "images", "type": "IMAGE", "link": 3},
+        {"name": "images", "type": "IMAGE", "link": 18},
         {"name": "reference_image", "type": "IMAGE", "link": 4}
       ],
       "outputs": [
@@ -236,7 +254,8 @@
   "links": [
     [1, 1, 0, 5, 0, "SUPER_SAM_PIPE"],
     [2, 2, 0, 3, 0, "VIDEO"],
-    [3, 3, 0, 5, 1, "IMAGE"],
+    [3, 3, 0, 13, 0, "IMAGE"],
+    [18, 13, 0, 5, 1, "IMAGE"],
     [4, 4, 0, 5, 2, "IMAGE"],
     [5, 5, 0, 8, 0, "MASK"],
     [6, 5, 1, 6, 0, "IMAGE"],
