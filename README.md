@@ -1,4 +1,4 @@
-# SuperSAM (v9.2 — Multi-Layer `L16+L22+L28`)
+# SuperSAM
 
 Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — my open-source project for building and running custom visual training workflows — using **Plato's Key**: instead of chaining two models with `(x, y)` points, a learned **Plato's Key + `MultiLayerFusion` + `Molmo3InstanceBridge`** projects **Molmo-3 4B's Multi-Layer internal states (`L16 + L22 + L28`)** straight into **SAM 3.1** in a single forward pass (zero text generation, zero coordinates), unlocking native 7-language prompts (`EN/PT/ES/FR/DE/JA/ZH`) with **no 32-token CLIP limit**, visual color/attribute reasoning, pure text-free Ref-Only (`prompt=""`), and external reference-image segmentation across crowded scenes and hard video cuts with SAM 3.1's pixel-sharp masks. Anyone can use **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** to train a specialized lightweight key (~70 MB) for their own domain or custom objects in minutes.
 
