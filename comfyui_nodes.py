@@ -996,6 +996,13 @@ class H3SuperSAMSegmentAdvanced:
                         "tooltip": "Run Molmo-3 every N frames (1=every frame, 4≈6fps on 24fps video, 6≈5fps on 30fps video) for 3x-5x faster video processing. SAM 3.1 still segments every frame at full FPS with smooth interpolation + automatic scene-cut keyframes.",
                     },
                 ),
+                "offload_after_run": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Offload Molmo-3 & SAM 3.1 back to CPU RAM after segmentation to free VRAM for downstream nodes (e.g. Flux/Wan/LTX). Disable for faster back-to-back iterations when you have spare VRAM.",
+                    },
+                ),
             },
             "optional": {
                 "reference_image": (
@@ -1026,6 +1033,7 @@ class H3SuperSAMSegmentAdvanced:
         ref_max_size: int = 384,
         use_latent_fallback: bool = True,
         molmo_every_n_frames: int = 1,
+        offload_after_run: bool = True,
         reference_image: torch.Tensor | None = None,
     ):
         sam3 = super_sam_pipe["sam3"]
@@ -1046,7 +1054,7 @@ class H3SuperSAMSegmentAdvanced:
         dev = super_sam_pipe["device"]
         memory_mode = super_sam_pipe.get("memory_mode", "keep_in_vram")
         stage_swap = _should_stage_swap(memory_mode, dev)
-        offload_after = memory_mode in ("auto", "dynamic_ram", "cpu_stream") and dev.type == "cuda"
+        offload_after = bool(offload_after_run) and (memory_mode != "keep_in_vram") and (dev.type == "cuda")
 
         tok = molmo_proc.tokenizer
         user_prompt = prompt.strip()
@@ -1403,6 +1411,13 @@ class H3SuperSAMSegment:
                         "tooltip": "Run Molmo-3 every N frames (1=every frame, 4≈6fps on 24fps video) for 3x-5x faster video segmentation. SAM 3.1 still segments every frame at full FPS with automatic scene-cut detection.",
                     },
                 ),
+                "offload_after_run": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Offload models to CPU RAM after processing to free VRAM for downstream nodes. Disable to keep models warm in VRAM for faster consecutive runs.",
+                    },
+                ),
             },
         }
 
@@ -1418,6 +1433,7 @@ class H3SuperSAMSegment:
         prompt: str = "pessoa",
         reference_image: torch.Tensor | None = None,
         molmo_every_n_frames: int = 1,
+        offload_after_run: bool = True,
         # Optional kwargs kept for backward compatibility with Python SuperSAMPipeline
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
@@ -1438,6 +1454,7 @@ class H3SuperSAMSegment:
             ref_max_size=384,
             use_latent_fallback=True,
             molmo_every_n_frames=molmo_every_n_frames,
+            offload_after_run=offload_after_run,
             reference_image=reference_image,
         )
 
