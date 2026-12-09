@@ -71,7 +71,7 @@
         {"name": "attention", "type": "IMAGE", "links": [6], "slot_index": 2}
       ],
       "properties": {"Node name for S&R": "H3SuperSAMSegment"},
-      "widgets_values": ["homem de jaqueta amarela", 1, true]
+      "widgets_values": ["homem de jaqueta amarela", 1, 0.8, 0.4, true]
     },
     {
       "id": 5,

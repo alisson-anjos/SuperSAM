@@ -1535,6 +1535,26 @@ class H3SuperSAMSegment:
                         "tooltip": "Run Molmo-3 every N frames (1=every frame, 4≈6fps on 24fps video) for 3x-5x faster video segmentation. SAM 3.1 still segments every frame at full FPS with automatic scene-cut detection.",
                     },
                 ),
+                "ref_priority": (
+                    "FLOAT",
+                    {
+                        "default": 0.80,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Reference-image strength (0.0=prompt only, 0.80=recommended balanced Re-ID, 1.0=100% driven by Molmo-3 reference attention).",
+                    },
+                ),
+                "ref_presence_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.40,
+                        "min": 0.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Minimum attention peak required to consider the referenced subject present (0.0=off, 0.40=balanced default, 0.50-0.65=strict camera-cut rejection).",
+                    },
+                ),
                 "offload_after_run": (
                     "BOOLEAN",
                     {
@@ -1557,12 +1577,12 @@ class H3SuperSAMSegment:
         prompt: str = "pessoa",
         reference_image: torch.Tensor | None = None,
         molmo_every_n_frames: int = 1,
+        ref_priority: float = 0.80,
+        ref_presence_threshold: float = 0.40,
         offload_after_run: bool = True,
         # Optional kwargs kept for backward compatibility with Python SuperSAMPipeline
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
-        ref_priority: float = 0.80,
-        ref_presence_threshold: float = 0.40,
     ):
         return H3SuperSAMSegmentAdvanced().segment(
             super_sam_pipe=super_sam_pipe,
