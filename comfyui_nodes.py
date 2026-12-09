@@ -994,8 +994,8 @@ class H3SuperSAMSegmentAdvanced:
                 "use_latent_fallback": (
                     "BOOLEAN",
                     {
-                        "default": False,
-                        "tooltip": "Optional fallback: when prompt/reference language grounding yields zero masks but Molmo-3 attention strongly fires, inject Molmo3InstanceBridge's 256d pred_geo_feats directly into SAM 3.1 DETR. Keep False (default) to avoid false positives when the object is absent.",
+                        "default": True,
+                        "tooltip": "When prompt/reference language grounding yields zero masks but Molmo-3 attention strongly fires (>=0.70), inject Molmo3InstanceBridge's 256d pred_geo_feats directly into SAM 3.1 DETR with strict overlap gating.",
                     },
                 ),
                 "molmo_every_n_frames": (
@@ -1013,6 +1013,16 @@ class H3SuperSAMSegmentAdvanced:
                     {
                         "default": True,
                         "tooltip": "Offload Molmo-3 & SAM 3.1 back to CPU RAM after segmentation to free VRAM for downstream nodes (e.g. Flux/Wan/LTX). Disable for faster back-to-back iterations when you have spare VRAM.",
+                    },
+                ),
+                "chunk_frames": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 512,
+                        "step": 8,
+                        "tooltip": "Context-window chunk size for long videos (0=process all at once; e.g. 64 or 120 processes in fixed-size windows to keep intermediate RAM & VRAM constant).",
                     },
                 ),
             },
@@ -1055,13 +1065,58 @@ class H3SuperSAMSegmentAdvanced:
         mask_expand_px: int = 0,
         target_max_size: int = 768,
         ref_max_size: int = 384,
-        use_latent_fallback: bool = False,
+        use_latent_fallback: bool = True,
         molmo_every_n_frames: int = 1,
         offload_after_run: bool = True,
+        chunk_frames: int = 0,
         reference_image: torch.Tensor | None = None,
         negative_prompt: str = "",
         points: dict | None = None,
+        _pbar=None,
     ):
+        total_frames = int(images.shape[0])
+        if _pbar is None:
+            try:
+                from comfy.utils import ProgressBar
+                _pbar = ProgressBar(total_frames)
+            except Exception:
+                _pbar = None
+
+        # Context-window chunking for long videos: keeps intermediate PIL/Molmo/VRAM caches constant!
+        c_sz = max(0, int(chunk_frames))
+        if c_sz > 0 and total_frames > c_sz:
+            all_m, all_o, all_h = [], [], []
+            for start in range(0, total_frames, c_sz):
+                end = min(total_frames, start + c_sz)
+                is_last = end >= total_frames
+                cm_out, co_out, ch_out = self.segment(
+                    super_sam_pipe=super_sam_pipe,
+                    images=images[start:end],
+                    prompt=prompt,
+                    confidence_threshold=confidence_threshold,
+                    isolate_top_instance=isolate_top_instance,
+                    ref_priority=ref_priority,
+                    ref_presence_threshold=ref_presence_threshold,
+                    mask_threshold=mask_threshold,
+                    mask_expand_px=mask_expand_px,
+                    target_max_size=target_max_size,
+                    ref_max_size=ref_max_size,
+                    use_latent_fallback=use_latent_fallback,
+                    molmo_every_n_frames=molmo_every_n_frames,
+                    offload_after_run=offload_after_run if is_last else False,
+                    chunk_frames=0,
+                    reference_image=reference_image,
+                    negative_prompt=negative_prompt,
+                    points=points,
+                    _pbar=_pbar,
+                )
+                all_m.append(cm_out)
+                all_o.append(co_out)
+                all_h.append(ch_out)
+                if not is_last:
+                    _release_vram()
+            return (torch.cat(all_m, dim=0), torch.cat(all_o, dim=0), torch.cat(all_h, dim=0))
+
         sam3 = super_sam_pipe["sam3"]
         sam3_proc = super_sam_pipe["sam3_proc"]
         vis_txt = super_sam_pipe["vis_txt"]
@@ -1341,10 +1396,12 @@ class H3SuperSAMSegmentAdvanced:
                         m_full = (m_prob > mask_threshold).float().cpu().numpy()
 
                 # 100% Pure Latent-State Fallback (zero boxes, zero coordinates):
-                # Only run when text/lang grounding produced NO candidates (never override an explicit presence rejection!).
+                # Only run when text/lang grounding produced NO candidates, with strict peak & mean-overlap gating
+                # so real Ref-Only subjects (e.g. a person entering a crowd with prompt="") are cleanly segmented
+                # while unrelated edge-bleed objects (e.g. a towel next to a bare arm) are strictly rejected.
                 if use_latent_fallback and (not rejected_by_presence) and m_full.max() < 0.5 and heat_t is not None and pred_geo_feats is not None and ref_priority > 0.0:
                     heat_peak = float(heat_t.max().item())
-                    vis_thr = max(0.35, float(ref_presence_threshold))
+                    vis_thr = max(0.70, float(ref_presence_threshold))
                     if heat_peak >= vis_thr:
                         bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                         bb_vis.update(vis_txt_dev)
@@ -1353,16 +1410,20 @@ class H3SuperSAMSegmentAdvanced:
                         pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
                         probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
                         masks_v = out_v["pred_masks"][0].sigmoid()
-                        keep_v = (probs_v >= max(0.15, confidence_threshold * 0.5)).nonzero(as_tuple=False).squeeze(-1)
+                        keep_v = (probs_v >= max(0.20, confidence_threshold * 0.6)).nonzero(as_tuple=False).squeeze(-1)
                         if keep_v.numel() > 0:
                             heat_up_v = F.interpolate(heat_t[None, None], size=masks_v.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
                             cm_v = (masks_v[keep_v] > mask_threshold).float()
                             m_area_v = cm_v.sum(dim=(-2, -1)).clamp(min=1.0)
                             inter_v = (cm_v * heat_up_v[None]).sum(dim=(-2, -1))
                             f1_v = (2.0 * inter_v) / (m_area_v + heat_up_v.sum().clamp(min=1.0))
-                            best_v = int(keep_v[(0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax()].item())
-                            m_prob_v = F.interpolate(masks_v[best_v][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
-                            m_full = (m_prob_v > mask_threshold).float().cpu().numpy()
+                            best_vi = int((0.25 * probs_v[keep_v] + 0.75 * f1_v).argmax().item())
+                            best_v_peak = float((cm_v[best_vi] * heat_up_v).max().item())
+                            best_v_mean = float((inter_v[best_vi] / m_area_v[best_vi]).item())
+                            if best_v_peak >= vis_thr and best_v_mean >= 0.20:
+                                best_v = int(keep_v[best_vi].item())
+                                m_prob_v = F.interpolate(masks_v[best_v][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
+                                m_full = (m_prob_v > mask_threshold).float().cpu().numpy()
 
                 if mask_expand_px != 0 and m_full.max() > 0.5:
                     m_full = _apply_mask_expand(m_full, mask_expand_px)
@@ -1491,6 +1552,8 @@ class H3SuperSAMSegmentAdvanced:
                 out_masks.append(m_t.cpu())
                 out_overlays.append(overlay_t.cpu())
                 out_heats.append(heat_vis_t.cpu())
+                if _pbar is not None:
+                    _pbar.update(1)
         finally:
             if offload_after:
                 molmo_model.to("cpu")
@@ -1562,6 +1625,16 @@ class H3SuperSAMSegment:
                         "tooltip": "Offload models to CPU RAM after processing to free VRAM for downstream nodes. Disable to keep models warm in VRAM for faster consecutive runs.",
                     },
                 ),
+                "chunk_frames": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 512,
+                        "step": 8,
+                        "tooltip": "Context-window chunk size for long videos (0=all at once; e.g. 64 or 120 keeps intermediate RAM & VRAM constant on long clips).",
+                    },
+                ),
             },
         }
 
@@ -1580,6 +1653,7 @@ class H3SuperSAMSegment:
         ref_priority: float = 0.80,
         ref_presence_threshold: float = 0.40,
         offload_after_run: bool = True,
+        chunk_frames: int = 0,
         # Optional kwargs kept for backward compatibility with Python SuperSAMPipeline
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
@@ -1596,9 +1670,10 @@ class H3SuperSAMSegment:
             mask_expand_px=0,
             target_max_size=768,
             ref_max_size=384,
-            use_latent_fallback=False,
+            use_latent_fallback=True,
             molmo_every_n_frames=molmo_every_n_frames,
             offload_after_run=offload_after_run,
+            chunk_frames=chunk_frames,
             reference_image=reference_image,
         )
 

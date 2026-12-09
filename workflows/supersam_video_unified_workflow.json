@@ -5,16 +5,31 @@
     {
       "id": 1,
       "type": "H3SuperSAMUnifiedLoader",
-      "pos": [40, 40],
-      "size": [430, 110],
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        430,
+        110
+      ],
       "flags": {},
       "order": 0,
       "mode": 0,
       "outputs": [
-        {"name": "super_sam_pipe", "type": "SUPER_SAM_PIPE", "links": [1], "slot_index": 0}
+        {
+          "name": "super_sam_pipe",
+          "type": "SUPER_SAM_PIPE",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        }
       ],
       "title": "Super SAM Unified Loader (Single File)",
-      "properties": {"Node name for S&R": "H3SuperSAMUnifiedLoader"},
+      "properties": {
+        "Node name for S&R": "H3SuperSAMUnifiedLoader"
+      },
       "widgets_values": [
         "supersam_molmo3_4b_int8_convrot.safetensors",
         "auto"
@@ -23,16 +38,31 @@
     {
       "id": 2,
       "type": "LoadVideo",
-      "pos": [40, 200],
-      "size": [340, 320],
+      "pos": [
+        40,
+        200
+      ],
+      "size": [
+        340,
+        320
+      ],
       "flags": {},
       "order": 1,
       "mode": 0,
       "outputs": [
-        {"name": "VIDEO", "type": "VIDEO", "links": [2], "slot_index": 0}
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
       ],
       "title": "Load Video (Native ComfyUI)",
-      "properties": {"Node name for S&R": "LoadVideo"},
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
       "widgets_values": [
         "030.mp4"
       ]
@@ -40,56 +70,141 @@
     {
       "id": 3,
       "type": "GetVideoComponents",
-      "pos": [430, 200],
-      "size": [240, 130],
+      "pos": [
+        430,
+        200
+      ],
+      "size": [
+        240,
+        130
+      ],
       "flags": {},
       "order": 2,
       "mode": 0,
       "inputs": [
-        {"name": "video", "type": "VIDEO", "link": 2}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 2
+        }
       ],
       "outputs": [
-        {"name": "images", "type": "IMAGE", "links": [3], "slot_index": 0},
-        {"name": "audio", "type": "AUDIO", "links": [8, 14], "slot_index": 1},
-        {"name": "fps", "type": "FLOAT", "links": [7, 11, 13], "slot_index": 2},
-        {"name": "bit_depth", "type": "COMBO", "links": null},
-        {"name": "color_space", "type": "COMBO", "links": null}
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            3
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [
+            8,
+            14
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [
+            7,
+            11,
+            13
+          ],
+          "slot_index": 2
+        },
+        {
+          "name": "bit_depth",
+          "type": "COMBO",
+          "links": null
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "links": null
+        }
       ],
       "title": "Get Video Components (Frames + FPS + Audio)",
-      "properties": {"Node name for S&R": "GetVideoComponents"}
+      "properties": {
+        "Node name for S&R": "GetVideoComponents"
+      }
     },
     {
       "id": 13,
       "type": "ImageFromBatch",
-      "pos": [430, 380],
-      "size": [240, 110],
+      "pos": [
+        430,
+        380
+      ],
+      "size": [
+        240,
+        110
+      ],
       "flags": {},
       "order": 3,
       "mode": 0,
       "inputs": [
-        {"name": "image", "type": "IMAGE", "link": 3}
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 3
+        }
       ],
       "outputs": [
-        {"name": "IMAGE", "type": "IMAGE", "links": [18], "slot_index": 0}
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            18
+          ],
+          "slot_index": 0
+        }
       ],
       "title": "Get Image from Batch (Limit 240f ≈ 10s @ 24fps)",
-      "properties": {"Node name for S&R": "ImageFromBatch"},
-      "widgets_values": [0, 240]
+      "properties": {
+        "Node name for S&R": "ImageFromBatch"
+      },
+      "widgets_values": [
+        0,
+        240
+      ]
     },
     {
       "id": 4,
       "type": "LoadImage",
-      "pos": [40, 580],
-      "size": [340, 320],
+      "pos": [
+        40,
+        580
+      ],
+      "size": [
+        340,
+        320
+      ],
       "flags": {},
       "order": 3,
       "mode": 0,
       "outputs": [
-        {"name": "IMAGE", "type": "IMAGE", "links": [4], "slot_index": 0},
-        {"name": "MASK", "type": "MASK", "links": null}
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
       ],
       "title": "Optional Reference Image (Re-ID)",
-      "properties": {"Node name for S&R": "LoadImage"},
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
       "widgets_values": [
         "01_same_group_1_person_source_pexels-fauxels-3228714.png",
         "image"
@@ -98,179 +213,523 @@
     {
       "id": 5,
       "type": "H3SuperSAMSegment",
-      "pos": [730, 160],
-      "size": [430, 320],
+      "pos": [
+        730,
+        160
+      ],
+      "size": [
+        430,
+        320
+      ],
       "flags": {},
       "order": 4,
       "mode": 0,
       "inputs": [
-        {"name": "super_sam_pipe", "type": "SUPER_SAM_PIPE", "link": 1},
-        {"name": "images", "type": "IMAGE", "link": 18},
-        {"name": "reference_image", "type": "IMAGE", "link": 4}
+        {
+          "name": "super_sam_pipe",
+          "type": "SUPER_SAM_PIPE",
+          "link": 1
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 18
+        },
+        {
+          "name": "reference_image",
+          "type": "IMAGE",
+          "link": 4
+        }
       ],
       "outputs": [
-        {"name": "mask", "type": "MASK", "links": [5], "slot_index": 0},
-        {"name": "overlay_image", "type": "IMAGE", "links": [6], "slot_index": 1},
-        {"name": "attention", "type": "IMAGE", "links": [12], "slot_index": 2}
+        {
+          "name": "mask",
+          "type": "MASK",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "overlay_image",
+          "type": "IMAGE",
+          "links": [
+            6
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "attention",
+          "type": "IMAGE",
+          "links": [
+            12
+          ],
+          "slot_index": 2
+        }
       ],
       "title": "Super SAM Segment",
-      "properties": {"Node name for S&R": "H3SuperSAMSegment"},
+      "properties": {
+        "Node name for S&R": "H3SuperSAMSegment"
+      },
       "widgets_values": [
         "pessoa",
         1,
         0.8,
         0.4,
-        true
+        true,
+        0
       ]
     },
     {
       "id": 6,
       "type": "CreateVideo",
-      "pos": [1240, 40],
-      "size": [260, 150],
+      "pos": [
+        1240,
+        40
+      ],
+      "size": [
+        260,
+        150
+      ],
       "flags": {},
       "order": 5,
       "mode": 0,
       "inputs": [
-        {"name": "images", "type": "IMAGE", "link": 6},
-        {"name": "fps", "type": "FLOAT", "link": 7, "widget": {"name": "fps"}},
-        {"name": "audio", "type": "AUDIO", "link": 8}
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "link": 7,
+          "widget": {
+            "name": "fps"
+          }
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 8
+        }
       ],
       "outputs": [
-        {"name": "VIDEO", "type": "VIDEO", "links": [9], "slot_index": 0}
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        }
       ],
       "title": "Create Overlay Video (Original FPS)",
-      "properties": {"Node name for S&R": "CreateVideo"},
-      "widgets_values": [30, "auto", "sRGB", "auto", "none"]
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        30,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
+      ]
     },
     {
       "id": 7,
       "type": "SaveVideo",
-      "pos": [1560, 40],
-      "size": [340, 280],
+      "pos": [
+        1560,
+        40
+      ],
+      "size": [
+        340,
+        280
+      ],
       "flags": {},
       "order": 6,
       "mode": 0,
       "inputs": [
-        {"name": "video", "type": "VIDEO", "link": 9}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 9
+        }
       ],
       "outputs": [
-        {"name": "video", "type": "VIDEO", "links": null}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
       ],
       "title": "Save Overlay Video",
-      "properties": {"Node name for S&R": "SaveVideo"},
-      "widgets_values": ["video/SuperSAM_overlay", "auto", "auto"]
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/SuperSAM_overlay",
+        "auto",
+        "auto"
+      ]
     },
     {
       "id": 8,
       "type": "MaskToImage",
-      "pos": [1240, 360],
-      "size": [220, 46],
+      "pos": [
+        1240,
+        360
+      ],
+      "size": [
+        220,
+        46
+      ],
       "flags": {},
       "order": 7,
       "mode": 0,
       "inputs": [
-        {"name": "mask", "type": "MASK", "link": 5}
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": 5
+        }
       ],
       "outputs": [
-        {"name": "IMAGE", "type": "IMAGE", "links": [10], "slot_index": 0}
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        }
       ],
-      "properties": {"Node name for S&R": "MaskToImage"}
+      "properties": {
+        "Node name for S&R": "MaskToImage"
+      }
     },
     {
       "id": 9,
       "type": "CreateVideo",
-      "pos": [1240, 440],
-      "size": [260, 150],
+      "pos": [
+        1240,
+        440
+      ],
+      "size": [
+        260,
+        150
+      ],
       "flags": {},
       "order": 8,
       "mode": 0,
       "inputs": [
-        {"name": "images", "type": "IMAGE", "link": 10},
-        {"name": "fps", "type": "FLOAT", "link": 11, "widget": {"name": "fps"}}
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 10
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "link": 11,
+          "widget": {
+            "name": "fps"
+          }
+        }
       ],
       "outputs": [
-        {"name": "VIDEO", "type": "VIDEO", "links": [15], "slot_index": 0}
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
       ],
       "title": "Create Mask Video (Original FPS)",
-      "properties": {"Node name for S&R": "CreateVideo"},
-      "widgets_values": [30, "auto", "sRGB", "auto", "none"]
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        30,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
+      ]
     },
     {
       "id": 10,
       "type": "SaveVideo",
-      "pos": [1560, 380],
-      "size": [340, 280],
+      "pos": [
+        1560,
+        380
+      ],
+      "size": [
+        340,
+        280
+      ],
       "flags": {},
       "order": 9,
       "mode": 0,
       "inputs": [
-        {"name": "video", "type": "VIDEO", "link": 15}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 15
+        }
       ],
       "outputs": [
-        {"name": "video", "type": "VIDEO", "links": null}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
       ],
       "title": "Save Mask Video",
-      "properties": {"Node name for S&R": "SaveVideo"},
-      "widgets_values": ["video/SuperSAM_mask", "auto", "auto"]
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/SuperSAM_mask",
+        "auto",
+        "auto"
+      ]
     },
     {
       "id": 11,
       "type": "CreateVideo",
-      "pos": [1240, 720],
-      "size": [260, 150],
+      "pos": [
+        1240,
+        720
+      ],
+      "size": [
+        260,
+        150
+      ],
       "flags": {},
       "order": 10,
       "mode": 0,
       "inputs": [
-        {"name": "images", "type": "IMAGE", "link": 12},
-        {"name": "fps", "type": "FLOAT", "link": 13, "widget": {"name": "fps"}},
-        {"name": "audio", "type": "AUDIO", "link": 14}
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 12
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "link": 13,
+          "widget": {
+            "name": "fps"
+          }
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 14
+        }
       ],
       "outputs": [
-        {"name": "VIDEO", "type": "VIDEO", "links": [16], "slot_index": 0}
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
       ],
       "title": "Create Attention Video (Original FPS)",
-      "properties": {"Node name for S&R": "CreateVideo"},
-      "widgets_values": [30, "auto", "sRGB", "auto", "none"]
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        30,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
+      ]
     },
     {
       "id": 12,
       "type": "SaveVideo",
-      "pos": [1560, 720],
-      "size": [340, 280],
+      "pos": [
+        1560,
+        720
+      ],
+      "size": [
+        340,
+        280
+      ],
       "flags": {},
       "order": 11,
       "mode": 0,
       "inputs": [
-        {"name": "video", "type": "VIDEO", "link": 16}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 16
+        }
       ],
       "outputs": [
-        {"name": "video", "type": "VIDEO", "links": null}
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
       ],
       "title": "Save Attention Video",
-      "properties": {"Node name for S&R": "SaveVideo"},
-      "widgets_values": ["video/SuperSAM_attention", "auto", "auto"]
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/SuperSAM_attention",
+        "auto",
+        "auto"
+      ]
     }
   ],
   "links": [
-    [1, 1, 0, 5, 0, "SUPER_SAM_PIPE"],
-    [2, 2, 0, 3, 0, "VIDEO"],
-    [3, 3, 0, 13, 0, "IMAGE"],
-    [18, 13, 0, 5, 1, "IMAGE"],
-    [4, 4, 0, 5, 2, "IMAGE"],
-    [5, 5, 0, 8, 0, "MASK"],
-    [6, 5, 1, 6, 0, "IMAGE"],
-    [7, 3, 2, 6, 1, "FLOAT"],
-    [8, 3, 1, 6, 2, "AUDIO"],
-    [9, 6, 0, 7, 0, "VIDEO"],
-    [10, 8, 0, 9, 0, "IMAGE"],
-    [11, 3, 2, 9, 1, "FLOAT"],
-    [12, 5, 2, 11, 0, "IMAGE"],
-    [13, 3, 2, 11, 1, "FLOAT"],
-    [14, 3, 1, 11, 2, "AUDIO"],
-    [15, 9, 0, 10, 0, "VIDEO"],
-    [16, 11, 0, 12, 0, "VIDEO"]
+    [
+      1,
+      1,
+      0,
+      5,
+      0,
+      "SUPER_SAM_PIPE"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      0,
+      "VIDEO"
+    ],
+    [
+      3,
+      3,
+      0,
+      13,
+      0,
+      "IMAGE"
+    ],
+    [
+      18,
+      13,
+      0,
+      5,
+      1,
+      "IMAGE"
+    ],
+    [
+      4,
+      4,
+      0,
+      5,
+      2,
+      "IMAGE"
+    ],
+    [
+      5,
+      5,
+      0,
+      8,
+      0,
+      "MASK"
+    ],
+    [
+      6,
+      5,
+      1,
+      6,
+      0,
+      "IMAGE"
+    ],
+    [
+      7,
+      3,
+      2,
+      6,
+      1,
+      "FLOAT"
+    ],
+    [
+      8,
+      3,
+      1,
+      6,
+      2,
+      "AUDIO"
+    ],
+    [
+      9,
+      6,
+      0,
+      7,
+      0,
+      "VIDEO"
+    ],
+    [
+      10,
+      8,
+      0,
+      9,
+      0,
+      "IMAGE"
+    ],
+    [
+      11,
+      3,
+      2,
+      9,
+      1,
+      "FLOAT"
+    ],
+    [
+      12,
+      5,
+      2,
+      11,
+      0,
+      "IMAGE"
+    ],
+    [
+      13,
+      3,
+      2,
+      11,
+      1,
+      "FLOAT"
+    ],
+    [
+      14,
+      3,
+      1,
+      11,
+      2,
+      "AUDIO"
+    ],
+    [
+      15,
+      9,
+      0,
+      10,
+      0,
+      "VIDEO"
+    ],
+    [
+      16,
+      11,
+      0,
+      12,
+      0,
+      "VIDEO"
+    ]
   ],
   "groups": [],
   "config": {},
