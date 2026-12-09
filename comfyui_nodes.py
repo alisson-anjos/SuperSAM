@@ -1237,11 +1237,13 @@ class H3SuperSAMSegmentAdvanced:
                         st_c = _interp_state(kf_states[k0], kf_states[k1], alpha)
                 return tuple(x.to(dev) if x is not None else None for x in st_c)
 
-            ctx_sam = torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else torch.no_grad()
+            def _sam_autocast():
+                return torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else torch.no_grad()
+
             for b in range(B):
                 frame_np = frame_nps[b]
                 im_in = im_ins[b]
-                with ctx_sam:
+                with _sam_autocast():
                     st = sam3_proc.set_image(im_in)
                 heat_np = np.zeros((H_orig, W_orig), dtype=np.float32)
 
@@ -1249,7 +1251,7 @@ class H3SuperSAMSegmentAdvanced:
                 if ref_pil is not None and bridge is not None:
                     bb_v = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                     bb_v.update(vis_txt_dev)
-                    with ctx_sam:
+                    with _sam_autocast():
                         _, img_feats, img_pos_embeds, vis_feat_sizes = sam3._get_img_feats(bb_v, sam3_proc.find_stage.img_ids)
                     pred_geo_feats, attn_logits_14 = bridge(h_ref, h_tgt, h_prompt_sp, img_feats[-1], img_pos_embeds[-1], tuple(vis_feat_sizes[-1]))
                     heat_t = attn_logits_14[0, 0].sigmoid()
@@ -1276,7 +1278,7 @@ class H3SuperSAMSegmentAdvanced:
                 bb_clean["language_features"] = seq
                 bb_clean["language_mask"] = torch.zeros((1, S), dtype=torch.bool, device=dev)
                 bb_clean["language_embeds"] = seq
-                with ctx_sam:
+                with _sam_autocast():
                     out = sam3.forward_grounding(
                         backbone_out=bb_clean,
                         find_input=sam3_proc.find_stage,
@@ -1298,7 +1300,7 @@ class H3SuperSAMSegmentAdvanced:
                     if float(heat_t.max().item()) >= max(0.35, float(ref_presence_threshold)):
                         bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                         bb_vis.update(vis_txt_dev)
-                        with ctx_sam:
+                        with _sam_autocast():
                             out_v = _sam3_forward_with_geo_feats(sam3, bb_vis, sam3_proc.find_stage, pred_geo_feats)
                         pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
                         probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
@@ -1352,7 +1354,8 @@ class H3SuperSAMSegmentAdvanced:
                     if heat_peak >= vis_thr:
                         bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
                         bb_vis.update(vis_txt_dev)
-                        out_v = _sam3_forward_with_geo_feats(sam3, bb_vis, sam3_proc.find_stage, pred_geo_feats)
+                        with _sam_autocast():
+                            out_v = _sam3_forward_with_geo_feats(sam3, bb_vis, sam3_proc.find_stage, pred_geo_feats)
                         pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
                         probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
                         masks_v = out_v["pred_masks"][0].sigmoid()
