@@ -1,6 +1,6 @@
 # SuperSAM
 
-Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — my open-source project for building and running custom visual training workflows — using **Plato's Key**: instead of chaining two models with `(x, y)` points, a learned **Plato's Key + `MultiLayerFusion` + `Molmo3InstanceBridge`** projects **Molmo-3 4B's Multi-Layer internal states (`L16 + L22 + L28`)** straight into **SAM 3.1** in a single forward pass (zero text generation, zero coordinates), unlocking native 7-language prompts (`EN/PT/ES/FR/DE/JA/ZH`) with **no 32-token CLIP limit**, visual color/attribute reasoning, pure text-free Ref-Only (`prompt=""`), and external reference-image segmentation across crowded scenes and hard video cuts with SAM 3.1's pixel-sharp masks. Anyone can use **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** to train a specialized lightweight key (~70 MB) for their own domain or custom objects in minutes.
+Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** using **Plato's Key**: instead of chaining two models with `(x, y)` points, a learned **Plato's Key + `MultiLayerFusion` + `Molmo3InstanceBridge`** projects **Molmo-3 4B's Multi-Layer internal states (`L16 + L22 + L28`)** straight into **SAM 3.1** in a single forward pass (zero text generation, zero coordinates), unlocking native 7-language prompts (`EN/PT/ES/FR/DE/JA/ZH`) with **no 32-token CLIP limit**, visual color/attribute reasoning, pure text-free Ref-Only (`prompt=""`), and external reference-image segmentation across crowded scenes and hard video cuts with SAM 3.1's pixel-sharp masks. You can also train a specialized lightweight key (~70 MB) for your own domain or custom objects in minutes using the included training workflow (`LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json`).
 
 ---
 
@@ -18,7 +18,7 @@ Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — m
 
 ## Why Molmo-3? (Can I use Qwen3.5, Gemma, or another VLM?)
 
-Yes — **Plato's Key + [LatentFlow](https://github.com/alisson-anjos/LatentFlow)** is model-agnostic, so you *can* train a bridge from Qwen3.5-9B, Gemma 4, or other VLMs into SAM 3.1.
+Yes — **Plato's Key** is model-agnostic, so you *can* train a bridge from Qwen3.5-9B, Gemma 4, or other VLMs into SAM 3.1.
 
 We chose **`allenai/Molmo3-4B`** (and **`Molmo3-8B`** on the roadmap) as the flagship backbone for **Super SAM** because Molmo-3 is purpose-built by Ai2 for **spatial perception, 2D/3D grounding, cross-view correspondence, and video object tracking** (building on Molmo-2's video pointing & tracking):
 - **Spatial & Tracking Priors Already Live in Its Hidden States:** Unlike general-purpose chat/captioning VLMs, Molmo-3 is explicitly trained for **2D/3D grounding, pointing, corresponding points across views, counting, referring-expression segmentation, and video pointing & tracking**. That means its Layer 28 `14×14` visual tokens already encode *where* a referenced person or object appears in a new frame — so our bridge only needs to read those internal states in a single forward pass (zero text generation).
@@ -73,7 +73,7 @@ Drop a single file directly into `ComfyUI/models/checkpoints/` and use **`Super 
 - `platos_keys/molmo3_4b_to_sam31_v92_multilayer_L16_22_28.safetensors` — Lightweight **v9.2 Multi-Layer (`L16+L22+L28`)** Plato's Key + LoRA + `MultiLayerFusion` + `Molmo3InstanceBridge` (~70 MB)
 - `donors/molmo3_4b_bf16.safetensors` & `donors/molmo3_4b_int8_convrot.safetensors` — Standalone Molmo-3 4B donors
 - `sam/sam3.1_multiplex_fp16.safetensors` + `sam/LICENSE` — SAM 3.1 Multiplex FP16 weights (Meta SAM License)
-- `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` — Portable **v9.2 Multi-Layer** **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** training template
+- `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` — Portable **v9.2 Multi-Layer** training workflow template
 
 Base models:
 - **Molmo-3 4B:** [allenai/Molmo3-4B](https://huggingface.co/allenai/Molmo3-4B) (Apache 2.0)
@@ -137,9 +137,9 @@ Nodes available under **`SuperSAM`**:
 
 ---
 
-## Train Your Own Specialized Super SAM Key with LatentFlow
+## Train Your Own Specialized Key
 
-Want a Super SAM key specialized for medical imaging, industrial inspection, specific e-commerce products, or custom characters? Open `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` in **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** and train a lightweight ~70 MB Multi-Layer (`L16+L22+L28`) key on a single consumer GPU in minutes (with class-balanced sampling, absence hard negatives, frozen-translator zero-drift mode, and live 7-language **Align** 2D PCA visualization).
+Want a key specialized for medical imaging, industrial inspection, specific e-commerce products, or custom characters? Load `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` to train a lightweight ~70 MB Multi-Layer (`L16+L22+L28`) key on a single consumer GPU in minutes (with class-balanced sampling, absence hard negatives, frozen-translator zero-drift mode, and live 7-language alignment visualization).
 
 ---
 
