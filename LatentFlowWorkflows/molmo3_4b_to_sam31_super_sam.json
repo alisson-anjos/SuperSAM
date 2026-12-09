@@ -1,7 +1,7 @@
 {
-  "id": "molmo3_4b_to_sam31_platos_key",
-  "name": "Molmo-3 4B (L28) + v5 MLP+EOS Dual-InfoNCE (21k · 8L r32) → SAM 3.1 256d",
-  "description": "Pure internal-state v5 Plato's Key: 8 blocks (20..27) Attention+MLP LoRA (r32), 4x EOS weight + EOS norm calibration + dual pooled/EOS InfoNCE across 21k 6-language concepts.",
+  "id": "molmo3_4b_to_sam31_supersam_v92_multilayer",
+  "name": "Super SAM v9.2 — Multi-Layer (L16+L22+L28) Spatial Grounding & Ref-ID → SAM 3.1",
+  "description": "100% pure internal-state Multi-Layer (L16+L22+L28) Spatial Grounding + Molmo3InstanceBridge workflow for SAM 3.1. Uses class-balanced sampling, absence hard negatives, stratified 7-language Align PCA scatter, and frozen-translator mode (text_adapter_lr=0) to preserve base multilingual skills with zero drift. Point Dataset Loader to any local folder of images/videos or a pre-mined pairs JSON.",
   "modality": "text",
   "nodes": [
     {
@@ -13,7 +13,7 @@
       },
       "params": {
         "source_type": "local_folder",
-        "source_uri": "./workspace/datasets/molmo3_sam31_universal_v4.txt",
+        "source_uri": "./workspace/datasets/my_domain_media",
         "modality": "text",
         "batch_size": 1,
         "iteration_mode": "all_once"
@@ -28,11 +28,11 @@
       },
       "params": {
         "encoder_arch": "Molmo-3 4B (Layer 28 · 2560d · VLM)",
-        "model_repo_or_path": "/mnt/c/Models/Molmo3-4B",
-        "layer_indices": "28",
+        "model_repo_or_path": "allenai/Molmo3-4B",
+        "layer_indices": "16,22,28",
         "quantization": "bf16",
         "cache_embeddings": false,
-        "max_tokens": 128
+        "max_tokens": 512
       }
     },
     {
@@ -44,7 +44,7 @@
       },
       "params": {
         "encoder_arch": "SAM 3.1 Multiplex (Layer 25 · 256d Resizer)",
-        "model_repo_or_path": "/home/alissonerdx/tools/ComfyUI/models/checkpoints/sam3.1_multiplex_fp16.safetensors",
+        "model_repo_or_path": "./workspace/checkpoints/sam3.1_multiplex_fp16.safetensors",
         "layer_indices": "25",
         "quantization": "bf16",
         "cache_embeddings": false,
@@ -62,25 +62,26 @@
         "solver": "ridge",
         "alignment_mode": "sentence",
         "ridge_lambda": 500.0,
-        "max_prompts": 21004,
+        "max_prompts": 1000,
         "sequential_load": true,
         "train_visual_adapter": false,
         "save_dtype": "float16",
-        "export_variant": "pk_lora_token",
+        "export_variant": "spatial_grounding_sam3",
         "feature_backend": "auto",
         "text_targets_folder": "",
-        "text_base_key_path": "./workspace/platos_keys/molmo3_4b_pk_token_v41_matchmax_sam31_256d.safetensors",
-        "output_path": "./workspace/platos_keys/molmo3_4b_pk_token_v5_mlp_eos_sam31_256d.safetensors",
-        "text_adapter_steps": 2400,
-        "text_adapter_lr": 8e-06,
+        "text_base_key_path": "./workspace/platos_keys/molmo3_4b_to_sam31_v92_multilayer_L16_22_28.safetensors",
+        "output_path": "./workspace/platos_keys/supersam_custom_multilayer_L16_22_28_sam31.safetensors",
+        "text_adapter_steps": 600,
+        "text_adapter_lr": 0.0,
         "text_adapter_blocks": 8,
         "text_joint_projection": true,
-        "text_proj_lr": 2e-05,
+        "text_proj_lr": 0.0002,
         "text_cosine_weight": 3.0,
         "text_rl_alignment": true,
         "text_rl_temperature": 1.0,
         "text_contrastive_weight": 0.0,
-        "text_grad_accum": 4
+        "text_grad_accum": 4,
+        "text_validate_every": 50
       }
     },
     {
