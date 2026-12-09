@@ -195,8 +195,10 @@ def _ensure_sam3_importable():
         except Exception:
             pass
     for cand in candidates:
-        if (cand / "sam3_lib").is_dir() and str(cand) not in sys.path:
-            sys.path.insert(0, str(cand))
+        if (cand / "sam3_lib").is_dir():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
     if "iopath" not in sys.modules:
         _pm = types.SimpleNamespace(
             open=open, exists=os.path.exists, isdir=os.path.isdir, isfile=os.path.isfile,
