@@ -932,11 +932,11 @@ class H3SuperSAMSegmentAdvanced:
                 "ref_presence_threshold": (
                     "FLOAT",
                     {
-                        "default": 0.35,
+                        "default": 0.45,
                         "min": 0.0,
                         "max": 0.95,
                         "step": 0.05,
-                        "tooltip": "Minimum Molmo-3 L28 attention peak inside the matched mask required to consider the reference subject present. Set 0.0 to disable absence rejection; raise (0.45-0.60) to strictly reject camera cuts where the subject leaves the frame.",
+                        "tooltip": "Minimum Molmo-3 attention peak inside the matched mask required to consider the reference subject present. Set 0.0 to disable absence rejection; raise (0.45-0.60) to strictly reject camera cuts where the subject leaves the frame.",
                     },
                 ),
                 "mask_threshold": (
@@ -1009,7 +1009,7 @@ class H3SuperSAMSegmentAdvanced:
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
         ref_priority: float = 0.80,
-        ref_presence_threshold: float = 0.35,
+        ref_presence_threshold: float = 0.45,
         mask_threshold: float = 0.50,
         mask_expand_px: int = 0,
         target_max_size: int = 768,
@@ -1207,20 +1207,39 @@ class H3SuperSAMSegmentAdvanced:
                 masks_t = out["pred_masks"][0].sigmoid()
                 keep_idx = (probs >= eff_conf_thr).nonzero(as_tuple=False).squeeze(-1)
 
+                # Pure Ref-Only Dual-Latent Candidate Pool (100% internal states, zero text, zero boxes):
+                # In Ref-Only mode (prompt=""), also query SAM 3.1 DETR with Molmo3InstanceBridge's 256d
+                # pred_geo_feats and pool its confident masks with R(h_ref.mean)'s masks so whole subjects
+                # (e.g. anime characters) are not stuck on partial hair/texture-only candidates.
+                cand_probs = probs[keep_idx] if keep_idx.numel() > 0 else probs[:0]
+                cand_masks = masks_t[keep_idx] if keep_idx.numel() > 0 else masks_t[:0]
+                if is_ref_only and use_latent_fallback and heat_t is not None and pred_geo_feats is not None:
+                    if float(heat_t.max().item()) >= max(0.35, float(ref_presence_threshold)):
+                        bb_vis = {k: v for k, v in st["backbone_out"].items() if not k.startswith("language_")}
+                        bb_vis.update(vis_txt_dev)
+                        out_v = _sam3_forward_with_geo_feats(sam3, bb_vis, sam3_proc.find_stage, pred_geo_feats)
+                        pres_v = out_v["presence_logit_dec"].sigmoid().unsqueeze(1) if "presence_logit_dec" in out_v else 1.0
+                        probs_v = (out_v["pred_logits"].sigmoid() * pres_v).squeeze(-1)[0]
+                        masks_v = out_v["pred_masks"][0].sigmoid()
+                        keep_v = (probs_v >= max(0.20, confidence_threshold * 0.6)).nonzero(as_tuple=False).squeeze(-1)
+                        if keep_v.numel() > 0:
+                            cand_probs = torch.cat([cand_probs, probs_v[keep_v]], dim=0)
+                            cand_masks = torch.cat([cand_masks, masks_v[keep_v]], dim=0)
+
                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
-                if keep_idx.numel() > 0:
+                if cand_probs.numel() > 0:
                     if heat_t is not None and isolate_top_instance:
                         heat_peak = float(heat_t.max().item())
                         if ref_presence_threshold > 0.0 and heat_peak < ref_presence_threshold:
                             m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                         else:
-                            heat_up = F.interpolate(heat_t[None, None], size=masks_t.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
-                            cm = (masks_t[keep_idx] > 0.5).float()
+                            heat_up = F.interpolate(heat_t[None, None], size=cand_masks.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+                            cm = (cand_masks > 0.5).float()
                             m_area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
                             inter = (cm * heat_up[None]).sum(dim=(-2, -1))
                             l28_f1 = (2.0 * inter) / (m_area + heat_up.sum().clamp(min=1.0))
                             rp = float(max(0.0, min(1.0, ref_priority)))
-                            p_k = probs[keep_idx]
+                            p_k = cand_probs
                             if rp <= 0.0:
                                 joint = p_k
                             elif rp >= 1.0:
@@ -1228,16 +1247,17 @@ class H3SuperSAMSegmentAdvanced:
                             else:
                                 joint = (1.0 - rp) * p_k + rp * l28_f1
                             best_local = int(joint.argmax().item())
-                            best_f1 = float(l28_f1[best_local].item())
                             best_mask_peak = float((cm[best_local] * heat_up).max().item())
-                            if ref_presence_threshold > 0.0 and rp > 0.0 and best_mask_peak < ref_presence_threshold:
+                            best_mask_mean = float((inter[best_local] / m_area[best_local]).item())
+                            if ref_presence_threshold > 0.0 and rp > 0.0 and (
+                                best_mask_peak < ref_presence_threshold or best_mask_mean < 0.12 * ref_presence_threshold
+                            ):
                                 m_full = np.zeros((H_orig, W_orig), dtype=np.float32)
                             else:
-                                best_q = int(keep_idx[best_local].item())
-                                m_low = (masks_t[best_q] > 0.5).float()
+                                m_low = (cand_masks[best_local] > 0.5).float()
                                 m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
                     else:
-                        m_low = (masks_t[keep_idx] > 0.5).any(dim=0).float()
+                        m_low = (cand_masks > 0.5).any(dim=0).float()
                         m_full = F.interpolate(m_low[None, None], size=(H_orig, W_orig), mode="nearest")[0, 0].cpu().numpy()
 
                 # 100% Pure Latent-State Fallback (zero boxes, zero coordinates):
@@ -1340,7 +1360,7 @@ class H3SuperSAMSegment:
         confidence_threshold: float = 0.30,
         isolate_top_instance: bool = True,
         ref_priority: float = 0.80,
-        ref_presence_threshold: float = 0.35,
+        ref_presence_threshold: float = 0.45,
     ):
         return H3SuperSAMSegmentAdvanced().segment(
             super_sam_pipe=super_sam_pipe,
