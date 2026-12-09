@@ -6,13 +6,15 @@ Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** using
 
 ## Highlights
 
-- **100% Pure Internal-State Multi-Layer Bridge (`L16 + L22 + L28`):** Single forward pass `Molmo-3 4B (L16+L22+L28) -> MultiLayerFusion + Plato's Key + Molmo3InstanceBridge -> SAM 3.1`. Zero `molmo.generate()`, zero `(x, y)` point chaining, zero bounding boxes.
+- **NEW in v12 (`v0.2.0`) — Open-World 28×28 SAM-Guided Spatial Grounding:** Decoupled Dual-Branch bridge (freezing the `v10.4` Ref-Only branch bit-exact while adding an Open-World Text-Only branch with causal dual-readout `add_generation_prompt=True` + a zero-initialized **SAM-guided `28×28` residual refiner**). Unseen open-world multilingual SAM mask IoU jumped from `0.381 → 0.671` and attention IoU from `0.433 → 0.709`, cleanly isolating complex 28+ token descriptions and multi-language visual attributes (`"mulher de vestido com bolinhas brancas"`, `"穿红衣服的男人"`, `"戴太阳镜的男人"`).
+- **NEW in v12 (`v0.2.0`) — Multi-Reference (`ImageBatch`) & `negative_reference_image`:** Pass up to 8 reference angles via `ImageBatch` into `reference_image`, and optionally pass 1–4 `negative_reference_image` frames to suppress/subtract unwanted people or objects (e.g. `"person"` minus a specific individual).
+- **100% Pure Internal-State Multi-Layer Bridge (`L16 + L22 + L28`):** Single forward pass `Molmo-3 4B (L16+L22+L28) -> MultiLayerFusion + Plato's Key + UnifiedMolmo3Bridge -> SAM 3.1`. Zero `molmo.generate()`, zero `(x, y)` point chaining, zero bounding boxes.
 - **No 32-Token Prompt Limit:** Completely bypasses SAM 3.1's 32-token CLIP text encoder and injects Molmo-3's full prompt sequence directly into SAM 3.1 DETR cross-attention (`language_features`).
 - **External Reference-Image Re-ID & Pure Ref-Only (`prompt=""`):** Isolate a single person or tiny `0.15%` accessory (like a wristband) across crowds, hard camera cuts (`0%` false positives on absent cuts), outfit changes, and glass reflections.
-- **Fast Video Mode (`molmo_every_n_frames`) + Auto Scene-Cut Detection:** Run Molmo-3 every N frames (3×–4× faster video processing) with automatic scene-cut keyframe insertion and smooth latent interpolation while SAM 3.1 still segments **100% of frames** at full resolution.
+- **Fast Video Mode (`molmo_every_n_frames`) + Auto Scene-Cut Detection + Chunked Context Windows (`chunk_frames`):** Run Molmo-3 every N frames (3×–4× faster video processing) with automatic scene-cut keyframe insertion and chunked context windows for 1+ minute videos while SAM 3.1 still segments **100% of frames** at full resolution.
 - **Native Multilingual Prompts (`EN / PT / ES / FR / DE / JA / ZH`):** Segments Portuguese, Spanish, French, German, Japanese, and Chinese concepts (`"homem de jaqueta amarela"`, `"táxi amarelo"`, `"穿黄色夹克的男人"`, `"眼镜"`) where native SAM 3.1 scores `0.00` (**98.6%–99.4% IoU** vs English).
 - **DynamicRAM, Stage-Swap & `offload_after_run` (8 GB+ GPUs):** `H3SuperSAMUnifiedLoader` supports `auto`, `dynamic_ram`, `keep_in_vram`, `cpu_stream` (**6.29 GB peak VRAM**), and `cpu`, plus a 1-click **`offload_after_run`** toggle directly on the segment nodes to free VRAM for Flux / Wan / LTX or keep models warm for fast iterations.
-- **Comfy Registry (`v0.1.1`) + Python API:** Install directly from **ComfyUI Manager / Comfy Registry**, clone into `ComfyUI/custom_nodes/SuperSAM`, or use as a standalone Python library (`from supersam import SuperSAMPipeline`).
+- **Comfy Registry (`v0.2.0`) + Python API:** Install directly from **ComfyUI Manager / Comfy Registry**, clone into `ComfyUI/custom_nodes/SuperSAM`, or use as a standalone Python library (`from supersam import SuperSAMPipeline`).
 
 ---
 
