@@ -1,16 +1,18 @@
-# SuperSAM
+# SuperSAM (v9.2 — Multi-Layer `L16+L22+L28`)
 
-Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — my open-source project for building and running custom visual training workflows — using **Plato's Key**: instead of chaining two models with `(x, y)` points, a learned **Plato's Key** projects **Molmo-3 4B's internal states (L28)** straight into **SAM 3.1** in a single forward pass (zero text generation, zero coordinates), unlocking native 7-language prompts (`EN/PT/ES/FR/DE/JA/ZH`), visual color/attribute reasoning, and external reference-image segmentation across crowded scenes and hard video cuts with SAM 3.1's pixel-sharp masks. Anyone can use **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** to build custom training workflows and train a specialized lightweight key (~71 MB) for their own domain or custom objects in minutes.
+Trained with **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** — my open-source project for building and running custom visual training workflows — using **Plato's Key**: instead of chaining two models with `(x, y)` points, a learned **Plato's Key + `MultiLayerFusion` + `Molmo3InstanceBridge`** projects **Molmo-3 4B's Multi-Layer internal states (`L16 + L22 + L28`)** straight into **SAM 3.1** in a single forward pass (zero text generation, zero coordinates), unlocking native 7-language prompts (`EN/PT/ES/FR/DE/JA/ZH`) with **no 32-token CLIP limit**, visual color/attribute reasoning, pure text-free Ref-Only (`prompt=""`), and external reference-image segmentation across crowded scenes and hard video cuts with SAM 3.1's pixel-sharp masks. Anyone can use **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** to train a specialized lightweight key (~70 MB) for their own domain or custom objects in minutes.
 
 ---
 
 ## Highlights
 
-- **100% Pure Internal-State Communication:** Single forward pass `Molmo-3 4B (L28) -> Plato's Key + Molmo3InstanceBridge -> SAM 3.1`. Zero `molmo.generate()`, zero `(x, y)` point chaining.
-- **External Reference-Image Segmentation (Re-ID) on Images & Videos:** Isolate one specific person or object in a multi-person scene, across hard camera cuts, outfit color changes, or glass reflections — a capability native SAM 3.1 does not have on its own.
-- **Native Multilingual Prompts (`EN / PT / ES / FR / DE / JA / ZH`):** Segments Portuguese, Spanish, French, German, Japanese, and Chinese concepts (`"homem de jaqueta amarela"`, `"óculos"`, `"xícara"`, `"穿黄色夹克的男人"`, `"眼镜"`) where native SAM 3.1 scores `0.00` (98.85%–99.78% IoU vs English).
-- **DynamicRAM & Automatic Stage-Swap (8 GB+ GPUs):** `H3SuperSAMUnifiedLoader` supports `dynamic_ram` (default), `keep_in_vram`, `cpu_stream`, and `cpu`. In `cpu_stream` / Stage-Swap mode, peak VRAM is only **6.29 GB** (`0.11 GB` idle after load, `0.22 GB` after segmentation — freeing 100% VRAM for Wan / LTX / Flux / MiniMax-H3 in the same ComfyUI workflow).
-- **Works Everywhere + Native ComfyUI Support:** Use as a standalone Python/PyTorch library (`from supersam import SuperSAMPipeline`) or clone directly into `ComfyUI/custom_nodes/SuperSAM` for plug-and-play ComfyUI nodes reading all-in-one unified checkpoints directly from `models/checkpoints/`.
+- **100% Pure Internal-State Multi-Layer Bridge (`L16 + L22 + L28`):** Single forward pass `Molmo-3 4B (L16+L22+L28) -> MultiLayerFusion + Plato's Key + Molmo3InstanceBridge -> SAM 3.1`. Zero `molmo.generate()`, zero `(x, y)` point chaining, zero bounding boxes.
+- **No 32-Token Prompt Limit:** Completely bypasses SAM 3.1's 32-token CLIP text encoder and injects Molmo-3's full prompt sequence directly into SAM 3.1 DETR cross-attention (`language_features`).
+- **External Reference-Image Re-ID & Pure Ref-Only (`prompt=""`):** Isolate a single person or tiny `0.15%` accessory (like a wristband) across crowds, hard camera cuts (`0%` false positives on absent cuts), outfit changes, and glass reflections.
+- **Fast Video Mode (`molmo_every_n_frames`) + Auto Scene-Cut Detection:** Run Molmo-3 every N frames (3×–4× faster video processing) with automatic scene-cut keyframe insertion and smooth latent interpolation while SAM 3.1 still segments **100% of frames** at full resolution.
+- **Native Multilingual Prompts (`EN / PT / ES / FR / DE / JA / ZH`):** Segments Portuguese, Spanish, French, German, Japanese, and Chinese concepts (`"homem de jaqueta amarela"`, `"táxi amarelo"`, `"穿黄色夹克的男人"`, `"眼镜"`) where native SAM 3.1 scores `0.00` (**98.6%–99.4% IoU** vs English).
+- **DynamicRAM, Stage-Swap & `offload_after_run` (8 GB+ GPUs):** `H3SuperSAMUnifiedLoader` supports `auto`, `dynamic_ram`, `keep_in_vram`, `cpu_stream` (**6.29 GB peak VRAM**), and `cpu`, plus a 1-click **`offload_after_run`** toggle directly on the segment nodes to free VRAM for Flux / Wan / LTX or keep models warm for fast iterations.
+- **Comfy Registry (`v0.1.1`) + Python API:** Install directly from **ComfyUI Manager / Comfy Registry**, clone into `ComfyUI/custom_nodes/SuperSAM`, or use as a standalone Python library (`from supersam import SuperSAMPipeline`).
 
 ---
 
@@ -63,15 +65,15 @@ We chose **`allenai/Molmo3-4B`** (and **`Molmo3-8B`** on the roadmap) as the fla
 Download weights and workflows from **[Alissonerdx/SuperSAM](https://huggingface.co/Alissonerdx/SuperSAM)**:
 
 ### Recommended for ComfyUI — All-in-One Unified Checkpoints (`unified/`)
-Drop a single file directly into `ComfyUI/models/checkpoints/` and use **`Super SAM Unified Loader (Single File → SAM 3.1)`** (contains Molmo-3 4B + baked LoRA + Plato's Key v8.1 + `Molmo3InstanceBridge` + SAM 3.1 FP16 in one checkpoint):
-- `unified/supersam_molmo3_4b_int8_convrot.safetensors` (~6.9 GB, **Recommended** — fast INT8 ConvRot)
-- `unified/supersam_molmo3_4b_bf16.safetensors` (~11.5 GB, full BF16)
+Drop a single file directly into `ComfyUI/models/checkpoints/` and use **`Super SAM Unified Loader (Single File → SAM 3.1)`** (contains Molmo-3 4B + baked LoRA + **v9.2 Multi-Layer (`L16+L22+L28`)** Plato's Key + `MultiLayerFusion` + `Molmo3InstanceBridge` + SAM 3.1 FP16 in one checkpoint):
+- `unified/supersam_molmo3_4b_int8_convrot.safetensors` (~7.0 GB, **Recommended** — fast INT8 ConvRot)
+- `unified/supersam_molmo3_4b_bf16.safetensors` (~19.7 GB, full BF16)
 
 ### Modular Components (Optional)
-- `platos_keys/molmo3_4b_to_sam31_v81_universal.safetensors` — Lightweight Plato's Key + LoRA + `Molmo3InstanceBridge` (~71 MB)
+- `platos_keys/molmo3_4b_to_sam31_v92_multilayer_L16_22_28.safetensors` — Lightweight **v9.2 Multi-Layer (`L16+L22+L28`)** Plato's Key + LoRA + `MultiLayerFusion` + `Molmo3InstanceBridge` (~70 MB)
 - `donors/molmo3_4b_bf16.safetensors` & `donors/molmo3_4b_int8_convrot.safetensors` — Standalone Molmo-3 4B donors
 - `sam/sam3.1_multiplex_fp16.safetensors` + `sam/LICENSE` — SAM 3.1 Multiplex FP16 weights (Meta SAM License)
-- `LatentFlowWorkflows/` — Ready-to-run **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** training templates
+- `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` — Portable **v9.2 Multi-Layer** **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** training template
 
 Base models:
 - **Molmo-3 4B:** [allenai/Molmo3-4B](https://huggingface.co/allenai/Molmo3-4B) (Apache 2.0)
@@ -128,22 +130,24 @@ git clone https://github.com/alisson-anjos/SuperSAM.git
 2. Load the default video workflow `workflows/supersam_video_unified_workflow.json`.
 
 Nodes available under **`SuperSAM`**:
-- **`Super SAM Unified Loader (Single File → SAM 3.1)`** *(Recommended)* — loads the all-in-one SuperSAM checkpoint directly from `ComfyUI/models/checkpoints/` in one dropdown with **`memory_mode`** (`dynamic_ram` default, `keep_in_vram`, `cpu_stream` ~6.29 GB VRAM peak, or `cpu`).
+- **`Super SAM Unified Loader (Single File → SAM 3.1)`** *(Recommended)* — loads the all-in-one SuperSAM checkpoint directly from `ComfyUI/models/checkpoints/` in one dropdown with **`memory_mode`** (`auto`, `dynamic_ram`, `keep_in_vram`, `cpu_stream` ~6.29 GB VRAM peak, or `cpu`).
 - **`Super SAM Loader (Molmo-3 + Plato's Key → SAM 3.1)`** — modular loader for separate `sam3_checkpoint`, `molmo3_model`, and `platos_key`.
-- **`Super SAM Segment (Image/Video + Ref Image)`** — accepts single images or video batches, detailed multiline `prompt` (any language, no 32-token CLIP limit), optional `reference_image`, `ref_priority`, and `ref_presence_threshold`, outputting `mask`, `overlay_image`, and `l28_attention`.
+- **`Super SAM Segment`** — clean plug-and-play node accepting images or video batches, multiline `prompt` (any language, no 32-token limit, or empty for Ref-Only), optional `reference_image`, **`molmo_every_n_frames`** (3×–4× faster video with auto scene-cut detection), and **`offload_after_run`** toggle, outputting `mask`, `overlay_image`, and `attention`.
+- **`Super SAM Segment (Advanced)`** — exposes fine-grained controls (`confidence_threshold`, `isolate_top_instance`, `ref_priority`, `ref_presence_threshold`, `mask_threshold`, `mask_expand_px`, `target_max_size`, `ref_max_size`, `use_latent_fallback`, `molmo_every_n_frames`, `offload_after_run`).
 
 ---
 
 ## Train Your Own Specialized Super SAM Key with LatentFlow
 
-Want a Super SAM key specialized for medical imaging, industrial inspection, specific e-commerce products, or custom characters? Open `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` in **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** and train a lightweight ~85 MB key on a single consumer GPU in minutes.
+Want a Super SAM key specialized for medical imaging, industrial inspection, specific e-commerce products, or custom characters? Open `LatentFlowWorkflows/molmo3_4b_to_sam31_super_sam.json` in **[LatentFlow](https://github.com/alisson-anjos/LatentFlow)** and train a lightweight ~70 MB Multi-Layer (`L16+L22+L28`) key on a single consumer GPU in minutes (with class-balanced sampling, absence hard negatives, frozen-translator zero-drift mode, and live 7-language **Align** 2D PCA visualization).
 
 ---
 
 ## Roadmap
 
-- **Molmo-3 8B → SAM 3.1:** Bring the exact same pure internal-state bridge (`Plato's Key + Molmo3InstanceBridge`) and All-in-One unified checkpoints (`BF16` & `INT8 ConvRot`) to **`Molmo-3 8B`** for even stronger visual reasoning, dense crowd Re-ID, and multilingual accuracy.
-- **v8.2 Absence-Aware Ref-ID:** Hard-negative absence training via LatentFlow (`spatial_grounding_sam3`) so attention cleanly drops to zero when the referenced subject leaves the frame across camera cuts.
+- **Inference Speedup (3×–4× faster Molmo-3):** Early-Exit at Layer 28 (skipping unused blocks `28..35` + `lm_head`) + native `384px` input sizing for Molmo-3 while keeping `768px` for SAM 3.1 + batched keyframe extraction.
+- **Direct Mask Supervision on `pred_geo_feats`:** Add `BCE + Dice` supervision directly through SAM 3.1's geometry decoder so pure text-free Ref-Only (`prompt=""`) masks stay rock-solid even under heavy occlusion.
+- **Molmo-3 8B → SAM 3.1:** Scale this exact validated **Multi-Layer (`L16 + L22 + L28`)** pure internal-state architecture (`4096d` hidden states, All-in-One `BF16` & `INT8 ConvRot` checkpoints) to **`allenai/Molmo3-8B`**.
 
 ---
 
