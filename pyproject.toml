@@ -1,6 +1,6 @@
 [project]
 name = "supersam"
-description = "Super SAM: 100% internal-state Plato's Key bridge projecting Molmo-3 4B (L28) directly into SAM 3.1 for multilingual prompts, visual attribute reasoning, and external reference-image segmentation (images & videos)."
+description = "Super SAM: 100% pure internal-state Multi-Layer (L16+L22+L28) Plato's Key + Molmo3InstanceBridge connecting Molmo-3 4B directly into SAM 3.1 for 7-language prompts, visual attribute reasoning, external reference-image Re-ID, and fast video segmentation."
 version = "0.1.0"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
