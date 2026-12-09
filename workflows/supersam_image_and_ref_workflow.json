@@ -4,22 +4,20 @@
   "nodes": [
     {
       "id": 1,
-      "type": "H3SuperSAMLoader",
+      "type": "H3SuperSAMUnifiedLoader",
       "pos": [60, 80],
-      "size": [420, 160],
+      "size": [430, 110],
       "flags": {},
       "order": 0,
       "mode": 0,
       "outputs": [
         {"name": "super_sam_pipe", "type": "SUPER_SAM_PIPE", "links": [1], "slot_index": 0}
       ],
-      "properties": {"Node name for S&R": "H3SuperSAMLoader"},
+      "title": "Super SAM Unified Loader (Single File)",
+      "properties": {"Node name for S&R": "H3SuperSAMUnifiedLoader"},
       "widgets_values": [
-        "sam3.1_multiplex_fp16.safetensors",
-        "Molmo3-4B",
-        "molmo3_4b_to_sam31_v92_multilayer_L16_22_28.safetensors",
-        "cuda",
-        ""
+        "supersam_molmo3_4b_int8_convrot.safetensors",
+        "auto"
       ]
     },
     {
