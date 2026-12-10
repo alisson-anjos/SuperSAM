@@ -1293,9 +1293,15 @@ class H3SuperSAMSegmentAdvanced:
         if temporal_tracking and int(images.shape[0]) > 1:
             call = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
             call["temporal_tracking"] = False
+            call["mask_expand_px"] = 0  # track the object itself; the margin is applied to the tracked result
             masks, _overlays, heats = self.segment(**call)
             sam31 = _native_sam31_from_pipe(super_sam_pipe)
             tracked = _track_with_sam31(sam31, images, masks, detection_confidence=track_detection_confidence)
+            if mask_expand_px != 0:
+                tracked = torch.stack([
+                    torch.from_numpy(_apply_mask_expand(m.numpy(), mask_expand_px)) if m.max() > 0.5 else m
+                    for m in tracked
+                ])
             return (tracked, _emerald_overlay(images, tracked), heats)
         total_frames = int(images.shape[0])
         if _pbar is None:
@@ -2391,21 +2397,20 @@ def _track_shot_with_sam31(sam3_model, images: torch.Tensor, detections: torch.T
 
 
 def _gate_tracks_by_detections(objs: torch.Tensor, detections: torch.Tensor, min_coverage: float = 0.7,
-                               grace: int = 6, dilate_frac: float = 0.03) -> torch.Tensor:
+                               grace: int = 6) -> torch.Tensor:
     """[N, n_obj, h, w] tracked objects -> [N, h, w] union, kept honest by the per-frame detections.
 
     SAM 3.1's memory can grow a track past the object (a shield spreading to the whole body), and ComfyUI
     matches detections to tracks by max(IoU, IoM), so a small detection inside that grown track keeps it
     alive. Per frame and object:
       * detections cover >= min_coverage of the track -> the track is shown as is (smooth, full edges);
-      * detections exist but cover less -> only the part of the track near them (dilated) is shown;
+      * detections exist but cover less -> only the part of the track inside them is shown (any margin
+        around a small object inside a grown track shows as a visible band of the wrong object);
       * no detection at all on this frame -> the track is shown for `grace` frames after its last
         confirmation (bridges detector dropouts), then hidden.
     """
     n, n_obj, h, w = objs.shape
     det = F.interpolate(detections[:, None].float(), size=(h, w), mode="nearest")[:, 0] > 0.5
-    r = int(round(dilate_frac * max(h, w)))
-    near = F.max_pool2d(det[:, None].float(), 2 * r + 1, stride=1, padding=r)[:, 0] > 0.5 if r > 0 else det
     area = objs.flatten(2).sum(-1).float()
     covered = (objs & det[:, None]).flatten(2).sum(-1).float()
     confirmed = (area > 0) & (covered >= min_coverage * area.clamp(min=1))
@@ -2418,7 +2423,7 @@ def _gate_tracks_by_detections(objs: torch.Tensor, detections: torch.Tensor, min
             if confirmed[t, k] or (not has_det[t] and since[k] <= grace):
                 out[t] |= objs[t, k]
             elif has_det[t]:
-                out[t] |= objs[t, k] & near[t]
+                out[t] |= objs[t, k] & det[t]
     return out
 
 

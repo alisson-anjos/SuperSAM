@@ -123,13 +123,13 @@ def test_gate_clips_grown_track_and_bridges_detector_gaps():
     shield = torch.zeros(n, 40, 40, dtype=torch.bool); shield[:, 16:24, 16:24] = True
     dets = shield.float().clone()
     dets[4:6] = 0  # detector dropout
-    out = cn._gate_tracks_by_detections(body[:, None], dets, grace=3, dilate_frac=0.0)
+    out = cn._gate_tracks_by_detections(body[:, None], dets, grace=3)
     assert torch.equal(out[0], shield[0])           # clipped to what the detector sees
     assert not out[4].any()                          # never confirmed: nothing to bridge
-    out = cn._gate_tracks_by_detections(shield[:, None], dets, grace=3, dilate_frac=0.0)
+    out = cn._gate_tracks_by_detections(shield[:, None], dets, grace=3)
     assert out.all(dim=0)[16:24, 16:24].all()        # confirmed track bridges the dropout
     dets[2:] = 0
-    out = cn._gate_tracks_by_detections(shield[:, None], dets, grace=3, dilate_frac=0.0)
+    out = cn._gate_tracks_by_detections(shield[:, None], dets, grace=3)
     assert out[:5].flatten(1).any(1).all() and not out[5:].any()
 
 
