@@ -1074,6 +1074,28 @@ class H3SuperSAMLoader:
         return (pipe,)
 
 
+def _select_by_attention(cand_masks: torch.Tensor, cand_probs: torch.Tensor, heat_t: torch.Tensor,
+                         prob_weight: float = 0.3, keep_ratio: float = 0.6) -> torch.Tensor:
+    """Pick the text-only candidates that Molmo-3's attention points at.
+
+    The best candidate maximises a blend of SAM score and attention F1. Other candidates are kept only when
+    the attention covers them about as densely as the best one, so plural prompts ("people") keep every
+    attended instance while a relational prompt ("the child held by the man") keeps one.
+    """
+    heat_up = F.interpolate(heat_t[None, None], size=cand_masks.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+    cm = (cand_masks > 0.5).float()
+    area = cm.sum(dim=(-2, -1)).clamp(min=1.0)
+    inter = (cm * heat_up[None]).sum(dim=(-2, -1))
+    f1 = (2.0 * inter) / (area + heat_up.sum().clamp(min=1.0))
+    mean_heat = inter / area
+    joint = prob_weight * cand_probs + (1.0 - prob_weight) * f1
+    best = int(joint.argmax().item())
+    keep = (mean_heat >= keep_ratio * mean_heat[best]).nonzero(as_tuple=False).squeeze(-1)
+    if keep.numel() == 0:
+        keep = torch.tensor([best], device=cand_masks.device)
+    return cand_masks[keep]
+
+
 def _apply_mask_expand(mask_np: np.ndarray, expand_px: int) -> np.ndarray:
     if expand_px == 0:
         return mask_np
@@ -1118,7 +1140,7 @@ class H3SuperSAMSegmentAdvanced:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "When Reference Image is connected, isolate ONLY the single instance matching the reference instead of returning all instances of the prompt class.",
+                        "tooltip": "With a Reference Image: keep ONLY the single instance matching the reference. Text-only: keep only the candidates Molmo-3 attention points at (all equally attended ones for plural prompts) instead of every instance of the prompt class.",
                     },
                 ),
                 "ref_priority": (
@@ -1657,7 +1679,9 @@ class H3SuperSAMSegmentAdvanced:
                                 m_prob = F.interpolate(cand_masks[best_local][None, None], size=(H_orig, W_orig), mode="bilinear", align_corners=False)[0, 0]
                                 m_full = (m_prob > mask_threshold).float().cpu().numpy()
                     else:
-                        if has_v10_text and text_uses_gen_prompt and heat_t is not None and cand_masks.shape[0] > 1:
+                        if has_v10_text and heat_t is not None and isolate_top_instance and cand_masks.shape[0] > 1:
+                            cand_masks = _select_by_attention(cand_masks, cand_probs, heat_t)
+                        elif has_v10_text and text_uses_gen_prompt and heat_t is not None and cand_masks.shape[0] > 1:
                             heat_peak_txt = float(heat_t.max().item())
                             if heat_peak_txt >= 0.70:
                                 heat_up_txt = F.interpolate(heat_t[None, None], size=cand_masks.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
@@ -2181,6 +2205,126 @@ class H3SuperSAMMaskRefine:
         return (m4.squeeze(1).clamp(0.0, 1.0).cpu(),)
 
 
+def _connected_components(fg: torch.Tensor) -> torch.Tensor:
+    """8-connected component labels of a bool [H, W] mask (0 = background), by max-label propagation."""
+    h, w = fg.shape
+    ids = torch.arange(1, h * w + 1, dtype=torch.float32, device=fg.device).view(h, w)
+    labels = torch.where(fg, ids, torch.zeros_like(ids))
+    for _ in range(h * w):
+        grown = F.max_pool2d(labels[None, None], 3, stride=1, padding=1)[0, 0] * fg
+        if torch.equal(grown, labels):
+            break
+        labels = grown
+    return labels.long()
+
+
+def _mask_instances(mask: torch.Tensor, min_area_frac: float, max_instances: int, work_size: int = 320) -> torch.Tensor:
+    """Split one binary frame mask into its connected components (largest first), as [K, H, W] float masks.
+
+    Components are found on a copy downscaled to at most `work_size` px per side (fast, enough to tell
+    objects apart) and mapped back onto the full-resolution mask.
+    """
+    fg = mask > 0.5
+    H, W = fg.shape
+    if not bool(fg.any()):
+        return torch.zeros((0, H, W))
+    s = min(1.0, work_size / max(H, W))
+    small = F.interpolate(fg[None, None].float(), size=(max(1, round(H * s)), max(1, round(W * s))), mode="area")[0, 0] > 0
+    labels = _connected_components(small)
+    labels = F.interpolate(labels[None, None].float(), size=(H, W), mode="nearest")[0, 0].long() * fg
+    ids, areas = labels[labels > 0].unique(return_counts=True)
+    keep = [(int(i), int(a)) for i, a in zip(ids, areas) if a >= min_area_frac * H * W]
+    keep.sort(key=lambda t: -t[1])
+    if max_instances > 0:
+        keep = keep[:max_instances]
+    if not keep:
+        return torch.zeros((0, H, W))
+    return torch.stack([(labels == i) for i, _ in keep]).float().cpu()
+
+
+class H3SuperSAMVideoTrack:
+    """Temporally consistent video masks: SuperSAM per-frame grounding drives SAM 3.1's multiplex memory tracker.
+
+    The Segment node decides WHAT to segment on each frame; SAM 3.1's tracker (ComfyUI native, loaded with
+    Load Checkpoint) carries each object through time with its memory bank, so masks stop flickering and keep
+    SAM's full-resolution edges. A detection matching a tracked object keeps it alive; an object no detection
+    confirms for a few frames fades out; a new detection starts a new track.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "sam3_model": ("MODEL", {"tooltip": "SAM 3.1 (sam3.1_multiplex) loaded with ComfyUI's Load Checkpoint."}),
+                "images": ("IMAGE", {"tooltip": "The same video frames given to Super SAM Segment."}),
+                "detections": ("MASK", {"tooltip": "Per-frame masks from Super SAM Segment: what to track."}),
+                "detect_interval": ("INT", {"default": 1, "min": 1, "max": 30, "tooltip": "Feed detections every N frames (1 = every frame). Between them the tracker propagates alone."}),
+                "detection_confidence": ("FLOAT", {"default": 0.7, "min": 0.51, "max": 1.0, "step": 0.01, "tooltip": "Confidence given to each detection. >= 0.8 lets a detection overwrite the tracked mask (follows the detector more, can bring back flicker); below keeps the tracker's mask and only uses detections to start, confirm or end tracks."}),
+                "max_objects": ("INT", {"default": 8, "min": 1, "max": 64, "tooltip": "Max tracked objects (connected components of the detections become separate objects)."}),
+                "min_area": ("FLOAT", {"default": 0.001, "min": 0.0, "max": 0.2, "step": 0.0005, "tooltip": "Ignore detection blobs smaller than this fraction of the frame."}),
+            },
+        }
+
+    RETURN_TYPES = ("MASK",)
+    RETURN_NAMES = ("mask",)
+    FUNCTION = "track"
+    CATEGORY = "SuperSAM"
+
+    def track(self, sam3_model, images, detections, detect_interval=1, detection_confidence=0.7, max_objects=8, min_area=0.001):
+        import comfy.model_management as mm
+        import comfy.utils
+        from comfy.ldm.sam3.tracker import unpack_masks
+
+        N, H, W, _ = images.shape
+        if detections.shape[0] != N:
+            raise ValueError(f"detections has {detections.shape[0]} frames but images has {N}")
+        mm.load_model_gpu(sam3_model)
+        device = mm.get_torch_device()
+        dtype = sam3_model.model.get_dtype()
+        model = sam3_model.model.diffusion_model
+        tracker = getattr(model, "tracker", None)
+        if tracker is None or not hasattr(tracker, "track_video_with_detection"):
+            raise RuntimeError("sam3_model must be SAM 3.1 (multiplex tracker); load sam3.1_multiplex with Load Checkpoint.")
+        bb = model.detector.backbone["vision_backbone"]
+
+        frame_of = {}
+
+        def backbone_fn(frame, frame_idx=None):
+            trunk_out = bb.trunk(frame)
+            if getattr(bb, "multiplex", False):
+                _, _, tf, tp = bb(frame, tracker_mode="propagation", cached_trunk=trunk_out, tracker_only=True)
+            else:
+                _, _, tf, tp = bb(frame, need_tracker=True, cached_trunk=trunk_out, tracker_only=True)
+            frame_of[id(trunk_out)] = frame_idx
+            return tf, tp, trunk_out
+
+        logit = float(np.log(detection_confidence / (1.0 - detection_confidence)))
+
+        def detect_fn(trunk_out):
+            idx = frame_of.pop(id(trunk_out), None)
+            inst = _mask_instances(detections[idx], min_area, max_objects) if idx is not None else torch.zeros((0, H, W))
+            k = inst.shape[0]
+            masks = (inst * 20.0 - 10.0).to(device=device, dtype=dtype)  # binary -> mask logits
+            scores = torch.full((1, k), logit, device=device, dtype=dtype)
+            return {"scores": scores, "masks": masks[None]}
+
+        frames_in = images[..., :3].movedim(-1, 1)
+        pbar = comfy.utils.ProgressBar(N)
+        with torch.no_grad():
+            res = tracker.track_video_with_detection(
+                backbone_fn, frames_in, None, detect_fn, new_det_thresh=0.5, max_objects=max_objects,
+                detect_interval=detect_interval, backbone_obj=bb, pbar=pbar, target_device=device, target_dtype=dtype)
+        packed = res["packed_masks"]
+        if packed is None:
+            return (torch.zeros(N, H, W),)
+        union = packed[:, 0].clone()
+        for i in range(1, packed.shape[1]):
+            union |= packed[:, i]
+        out = unpack_masks(union).unsqueeze(1).float()
+        out = F.interpolate(out, size=(H, W), mode="bilinear", align_corners=False)[:, 0]
+        return ((out > 0.5).float().cpu(),)
+
+
 SUPER_SAM_NODE_CLASS_MAPPINGS = {
     "H3SuperSAMUnifiedLoader": H3SuperSAMUnifiedLoader,
     "H3SuperSAMLoader": H3SuperSAMLoader,
@@ -2188,6 +2332,7 @@ SUPER_SAM_NODE_CLASS_MAPPINGS = {
     "H3SuperSAMSegmentAdvanced": H3SuperSAMSegmentAdvanced,
     "H3SuperSAMPoints": H3SuperSAMPoints,
     "H3SuperSAMMaskRefine": H3SuperSAMMaskRefine,
+    "H3SuperSAMVideoTrack": H3SuperSAMVideoTrack,
 }
 
 SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2197,4 +2342,5 @@ SUPER_SAM_NODE_DISPLAY_NAME_MAPPINGS = {
     "H3SuperSAMSegmentAdvanced": "Super SAM Segment (Advanced)",
     "H3SuperSAMPoints": "Super SAM Points (Positive / Negative)",
     "H3SuperSAMMaskRefine": "Super SAM Mask Refine & Temporal Smooth",
+    "H3SuperSAMVideoTrack": "Super SAM Video Track (SAM 3.1 memory)",
 }
