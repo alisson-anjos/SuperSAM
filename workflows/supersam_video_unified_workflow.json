@@ -163,7 +163,7 @@
           "slot_index": 0
         }
       ],
-      "title": "Get Image from Batch (Limit 240f ≈ 10s @ 24fps)",
+      "title": "Get Image from Batch (Limit 240f \u2248 10s @ 24fps)",
       "properties": {
         "Node name for S&R": "ImageFromBatch"
       },
@@ -277,7 +277,9 @@
         0.8,
         0.4,
         true,
-        0
+        0,
+        true,
+        0.7
       ]
     },
     {

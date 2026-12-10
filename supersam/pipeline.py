@@ -90,6 +90,7 @@ class SuperSAMPipeline:
             ref_priority=ref_priority,
             ref_presence_threshold=ref_presence_threshold,
             reference_image=ref_t,
+            temporal_tracking=False,  # SAM 3.1 tracking runs on ComfyUI's native model (ComfyUI only)
         )
         return {
             "masks": masks.numpy(),
